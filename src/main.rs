@@ -8,6 +8,7 @@ mod gpu3d;
 mod imaging;
 mod mesh3d;
 mod settings;
+mod thumb_id;
 mod win32;
 
 use eframe::{NativeOptions, egui};
@@ -3560,7 +3561,35 @@ fn main() -> eframe::Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
 
-    let initial_path: Option<PathBuf> = args.get(1).map(PathBuf::from);
+    // 第一个非选项参数当作要打开的图片/模型路径（以 -- 开头的视为开关）
+
+    let initial_path: Option<PathBuf> = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .map(PathBuf::from);
+
+    // ── 无界面注册入口：dadaview.exe --register ──
+    // 供安装器 / 脚本 / 回归测试调用：写文件关联 + 3D 缩略图 handler 后立即退出
+
+    if args.iter().any(|a| a == "--register") {
+        let exts: Vec<String> = AppSettings::load().associated_exts;
+        let with_default = args.iter().any(|a| a == "--register-default");
+        file_assoc::upgrade_legacy_model_associations();
+        let code = match file_assoc::register_file_association(&exts, with_default) {
+            Ok(()) => 0,
+            Err(_) => 2,
+        };
+        std::process::exit(code);
+    }
+
+    // ── 无界面反注册入口：dadaview.exe --unregister ──
+    // 卸载器删除文件前调用，先清掉 3D 缩略图 handler，避免留下指向已删 DLL 的 CLSID
+
+    if args.iter().any(|a| a == "--unregister") {
+        file_assoc::unregister_thumbnail_provider();
+        std::process::exit(0);
+    }
 
     // ── 旧关联静默迁移：把仍指向通用 ProgID 的关联切到每格式专属 ProgID，
     //    让各格式显示自己的文档图标（幂等；只在命中旧值时改写）──
@@ -3570,6 +3599,11 @@ fn main() -> eframe::Result<()> {
             thread::spawn(move || file_assoc::migrate_legacy_progids(&associated));
         }
     }
+
+    // ── 3D 缩略图 handler：安装路径/版本变化后重新指向当前 DLL；
+    //    DLL 缺失（免安装包只放了 exe）则自动撤销注册；
+    //    顺带把仍指向旧通用 ProgID 的模型格式升级到专属 ProgID ──
+    thread::spawn(file_assoc::upgrade_legacy_model_associations);
 
     // ── 单实例检测：尝试连接已有管道 ──
 

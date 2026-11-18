@@ -968,6 +968,7 @@ dependencies = [
  "bytemuck",
  "chrono",
  "eframe",
+ "egui",
  "flate2",
  "glam",
  "gltf",

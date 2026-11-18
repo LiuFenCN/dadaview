@@ -6,6 +6,14 @@ use winreg::RegKey;
 /// 我们的 ProgID（图片/模型查看器共用）
 pub(crate) const PROG_ID: &str = "DaDaView.Image";
 
+/// `IThumbnailProvider` 的 ShellEx 子键（与 handler 接口 IID 同值）
+const THUMB_SHELLEX_KEY: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
+
+/// 缩略图 COM 服务器 DLL 文件名（与 exe 同目录）
+const THUMB_DLL_NAME: &str = "dadaview_thumb.dll";
+
+const THUMB_FRIENDLY_NAME: &str = "DaDaView 3D 缩略图";
+
 /// UserChoice 哈希里的"experience"字符串兜底值（与 shell32.dll 中一致）
 const EXPERIENCE_FALLBACK: &str =
     "User Choice set via Windows User Experience {D18B6DD5-6124-4341-9318-804003BAFA0B}";
@@ -613,11 +621,16 @@ pub(crate) fn register_file_association(exts: &[String], set_default: bool) -> R
 
     let mut uc_failures: Vec<String> = Vec::new();
 
+    // 注册失败收集（注册表某一步出错也只跳过该格式）
+
+    let mut ext_failures: Vec<String> = Vec::new();
+
     // 关联各扩展名
 
     for ext in exts {
-        // 每个扩展名一个专属 ProgID，携带该格式自己的文档图标
-        register_per_ext_progid(&hkcu, ext, exe_str)?;
+        let outcome = (|| -> Result<(), String> {
+            // 每个扩展名一个专属 ProgID，携带该格式自己的文档图标
+            register_per_ext_progid(&hkcu, ext, exe_str)?;
 
         let ext_prog_id = per_ext_prog_id(ext);
 
@@ -712,6 +725,13 @@ pub(crate) fn register_file_association(exts: &[String], set_default: bool) -> R
                 }
             }
         }
+
+            Ok(())
+        })();
+
+        if let Err(e) = outcome {
+            ext_failures.push(format!(".{}: {}", ext, e));
+        }
     }
 
     // 通知 shell 刷新
@@ -730,14 +750,261 @@ pub(crate) fn register_file_association(exts: &[String], set_default: bool) -> R
         );
     }
 
-    if !uc_failures.is_empty() {
-        return Err(format!(
-            "部分格式的默认查看器设置失败: {}",
-            uc_failures.join("；")
-        ));
+    // 3D 模型缩略图 handler：DLL 在就注册，DLL 不在就清掉旧项
+
+    let _thumb_enabled = sync_thumbnail_provider();
+
+    if !uc_failures.is_empty() || !ext_failures.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        if !uc_failures.is_empty() {
+            parts.push(format!(
+                "部分格式的默认查看器设置失败: {}",
+                uc_failures.join("；")
+            ));
+        }
+        if !ext_failures.is_empty() {
+            parts.push(format!("部分格式的注册表写入失败: {}", ext_failures.join("；")));
+        }
+        return Err(parts.join("；"));
     }
 
     Ok(())
+}
+
+// ─── 3D 缩略图 COM 服务器注册 ─────────────────────────────
+
+/// 与 exe 同目录的 `dadaview_thumb.dll`
+fn thumb_dll_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dll = exe.parent()?.join(THUMB_DLL_NAME);
+    dll.is_file().then_some(dll)
+}
+
+fn is_model_ext(ext: &str) -> bool {
+    crate::mesh3d::MODEL_EXTS.contains(&ext)
+}
+
+/// 需要挂缩略图 handler 的格式：文档图标清单里的全部模型格式
+/// （图像格式由 Windows 自带的 WIC 缩略图处理，无需我们介入）。
+fn thumbnail_exts() -> impl Iterator<Item = &'static str> {
+    crate::ext_icons::DOC_ICON_EXTS
+        .iter()
+        .copied()
+        .filter(|ext| is_model_ext(ext))
+}
+
+/// 注册（或清理）3D 模型缩略图 COM 服务器，返回当前是否启用。
+///
+/// * DLL 存在：写 CLSID / InprocServer32 / Approved，并给每个模型格式的专属
+///   ProgID 挂上 `ShellEx\{IThumbnailProvider}`。Explorer 于是能显示预览图；
+///   解析失败时仍自动回落到文档图标。
+/// * DLL 不存在（旧版安装、用户删了文件、或免安装包只复制了 exe）：删除这些
+///   注册项，避免遗留一个指向缺失 DLL 的 handler，让 Explorer 每次取缩略图都
+///   尝试加载失败。
+///
+/// 遍历全部模型格式而不是用户勾选的子集：ShellEx 只在该 ProgID 成为默认打开
+/// 方式时才会被用到，多写几个键没有任何副作用。
+pub(crate) fn sync_thumbnail_provider() -> bool {
+    use winreg::enums::*;
+
+    let Some(dll) = thumb_dll_path() else {
+        unregister_thumbnail_provider();
+        return false;
+    };
+    let Some(dll_str) = dll.to_str() else {
+        return false;
+    };
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let clsid = crate::thumb_id::clsid_string();
+
+    // 1) CLSID → InprocServer32
+    let clsid_root = format!("SOFTWARE\\Classes\\CLSID\\{}", clsid);
+    let Ok((key, _)) = hkcu.create_subkey(&clsid_root) else {
+        return false;
+    };
+    let _ = key.set_value("", &THUMB_FRIENDLY_NAME);
+
+    let Ok((inproc, _)) = hkcu.create_subkey(format!("{}\\InprocServer32", clsid_root)) else {
+        return false;
+    };
+    if inproc.set_value("", &dll_str).is_err() {
+        return false;
+    }
+    let _ = inproc.set_value("ThreadingModel", &"Apartment");
+
+    // 2) Shell 扩展批准清单（Explorer 只加载列在这里的非微软扩展）
+    if let Ok((approved, _)) = hkcu.create_subkey(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
+    ) {
+        let _ = approved.set_value(&clsid, &THUMB_FRIENDLY_NAME);
+    }
+
+    // 3) 每个模型格式的专属 ProgID → ShellEx
+    let mut registered = 0usize;
+    for ext in thumbnail_exts() {
+        let shell_ex_path = format!(
+            "SOFTWARE\\Classes\\{}\\ShellEx\\{}",
+            per_ext_prog_id(ext),
+            THUMB_SHELLEX_KEY
+        );
+        match hkcu.create_subkey(&shell_ex_path) {
+            Ok((shell_ex, _)) => {
+                if shell_ex.set_value("", &clsid).is_ok() {
+                    registered += 1;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    // 4) 扩展名级的 SystemFileAssociations → ShellEx。
+    //    某些格式的默认 ProgID 被别的软件（Bambu Studio / Visual Studio 等）
+    //    占着，或 UserChoice 指向的历史 ProgID 已失效，Explorer 会跳过上面的
+    //    per-ProgID handler 直接回落文档图标；挂到扩展名级可以把这些情况兜住。
+    //    本项目自己的 handler 只认模型文件，认不出来会返回失败、由 shell 回落到
+    //    系统自带缩略图，所以不影响同扩展名的图片等其它内容。
+    for ext in thumbnail_exts() {
+        let shell_ex_path = format!(
+            "SOFTWARE\\Classes\\SystemFileAssociations\\.{}\\ShellEx\\{}",
+            ext, THUMB_SHELLEX_KEY
+        );
+        if let Ok((shell_ex, _)) = hkcu.create_subkey(&shell_ex_path)
+            && shell_ex.set_value("", &clsid).is_ok()
+        {
+            registered += 1;
+        }
+    }
+
+    if registered > 0 {
+        notify_shell_assoc_changed();
+    }
+    true
+}
+
+/// 删除缩略图 handler 的全部注册项（DLL 缺失或卸载时调用）
+pub(crate) fn unregister_thumbnail_provider() {
+    use winreg::enums::*;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let clsid = crate::thumb_id::clsid_string();
+    let mut removed = false;
+
+    if let Ok(approved) = hkcu.open_subkey_with_flags(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
+        KEY_ALL_ACCESS,
+    ) && approved.delete_value(&clsid).is_ok()
+    {
+        removed = true;
+    }
+
+    for ext in thumbnail_exts() {
+        let path = format!(
+            "SOFTWARE\\Classes\\{}\\ShellEx\\{}",
+            per_ext_prog_id(ext),
+            THUMB_SHELLEX_KEY
+        );
+        if let Ok(key) = hkcu.open_subkey_with_flags(&path, KEY_ALL_ACCESS)
+            && key.delete_subkey_all("").is_ok()
+        {
+            removed = true;
+        }
+        // 空的 ShellEx 父键也顺手清掉
+        let parent = format!("SOFTWARE\\Classes\\{}\\ShellEx", per_ext_prog_id(ext));
+        if let Ok(key) = hkcu.open_subkey_with_flags(&parent, KEY_ALL_ACCESS)
+            && key.delete_subkey(THUMB_SHELLEX_KEY).is_ok()
+        {
+            removed = true;
+        }
+
+        // 扩展名级（SystemFileAssociations）同样清理
+        let sfa_path = format!(
+            "SOFTWARE\\Classes\\SystemFileAssociations\\.{}\\ShellEx\\{}",
+            ext, THUMB_SHELLEX_KEY
+        );
+        if let Ok(key) = hkcu.open_subkey_with_flags(&sfa_path, KEY_ALL_ACCESS)
+            && key.delete_subkey_all("").is_ok()
+        {
+            removed = true;
+        }
+        let sfa_parent = format!(
+            "SOFTWARE\\Classes\\SystemFileAssociations\\.{}\\ShellEx",
+            ext
+        );
+        if let Ok(key) = hkcu.open_subkey_with_flags(&sfa_parent, KEY_ALL_ACCESS)
+            && key.delete_subkey(THUMB_SHELLEX_KEY).is_ok()
+        {
+            removed = true;
+        }
+    }
+
+    if let Ok(key) = hkcu.open_subkey_with_flags(
+        format!("SOFTWARE\\Classes\\CLSID\\{}", clsid),
+        KEY_ALL_ACCESS,
+    ) {
+        let _ = key.delete_subkey_all("InprocServer32");
+        let _ = key.delete_subkey_all("");
+        removed = true;
+    }
+
+    if removed {
+        notify_shell_assoc_changed();
+    }
+}
+
+/// 把仍指向旧通用 ProgID（`DaDaView.Image`）的**模型格式**升级到专属 ProgID。
+///
+/// 只处理模型格式：图像格式继续按原样走系统自带缩略图，不受影响。
+/// 升级后既保留文档图标，也具备 3D 缩略图（专属 ProgID 上挂着 ShellEx）。
+pub(crate) fn upgrade_legacy_model_associations() {
+    use winreg::enums::*;
+
+    let Ok(exe) = std::env::current_exe() else {
+        sync_thumbnail_provider();
+        return;
+    };
+    let Some(exe_str) = exe.to_str() else {
+        sync_thumbnail_provider();
+        return;
+    };
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let mut touched: Vec<String> = Vec::new();
+
+    for ext in thumbnail_exts() {
+        let ext_path = format!("SOFTWARE\\Classes\\.{}", ext);
+        let uc_path = format!(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.{}\\UserChoice",
+            ext
+        );
+        let ext_default = hkcu
+            .open_subkey_with_flags(&ext_path, KEY_READ)
+            .and_then(|k| k.get_value::<String, _>(""))
+            .ok();
+        let user_choice = hkcu
+            .open_subkey_with_flags(&uc_path, KEY_READ)
+            .and_then(|k| k.get_value::<String, _>("ProgId"))
+            .ok();
+
+        let legacy = ext_default.as_deref() == Some(PROG_ID)
+            || user_choice.as_deref() == Some(PROG_ID);
+        if legacy && register_per_ext_progid(&hkcu, ext, exe_str).is_ok() {
+            touched.push(ext.to_string());
+        }
+    }
+
+    if !touched.is_empty() {
+        migrate_legacy_progids(&touched);
+    }
+    sync_thumbnail_provider();
+}
+
+fn notify_shell_assoc_changed() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
 }
 
 /// 启动时的静默迁移：把仍指向通用 ProgID（`DaDaView.Image`）的旧关联
@@ -796,6 +1063,8 @@ pub(crate) fn migrate_legacy_progids(exts: &[String]) {
             changed = true;
         }
     }
+
+    // 缩略图 handler 由启动流程单独同步（见 main.rs），这里只负责文件关联
 
     if changed {
         // 通知 shell 刷新图标缓存

@@ -6,6 +6,7 @@
 /installer/obj
 /installer/launcher/target
 /installer/uninstaller/target
+/thumb/target
 *.exe
 
 # WorkBuddy agent workspace

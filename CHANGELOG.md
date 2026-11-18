@@ -2,6 +2,29 @@
 
 本项目的所有重要变更记录。版本号遵循 `主.次.修订`。
 
+## [未发布] - 2026-11-19
+
+### 新增
+
+- **资源管理器 3D 模型缩略图**（此前模型文件在「大图标/中图标」视图只显示文档图标，无法直接辨认模型）
+  - 新增 `thumb/`（`dadaview_thumb.dll`）：in-proc COM 服务器，注册为 `IThumbnailProvider`（`{e357fccd-a995-4576-b01f-234630154e96}`），复用 `src/mesh3d.rs` 的软件光栅化把模型渲染成 256×256 透明底预览图；渲染失败返回失败 HRESULT，资源管理器自动回落到格式文档图标
+  - 关键实现：资源管理器**只 QI `IInitializeWithStream`**（实测对 `IInitializeWithFile` 视而不见），而流不带文件名——DLL 读取流字节后按文件头嗅探格式（GLB / FBX / STL / OBJ / PLY / OFF / 3DS / DAE / 3MF / USDZ / PMX / VTK / G-code…），落到 `%TEMP%\dadaview-thumb` 下的临时文件再交给现有加载器，实例释放时清理
+  - 安全边界：入口全部 `catch_unwind`（崩溃只会回落图标，不会带崩 explorer.exe）；文件大小上限 192 MB、缩略图边长 16–1024；非模型后缀直接拒绝
+  - 白模描边：透明背景上给模型加一圈淡阴影并把轮廓内侧压暗 20%，避免白模在浅色背景上「隐身」
+  - 注册与清理：启动时 / `dadaview.exe --register` 写入 `HKCU\Software\Classes\CLSID\{2B7C4E19-5A3D-4F62-9CE8-31075DB2A604}`、`Shell Extensions\Approved` 与全部模型格式 ProgID 的 `ShellEx`，**同时**挂到扩展名级 `SystemFileAssociations\.<ext>\ShellEx`，并广播 `SHCNE_ASSOCCHANGED`；DLL 缺失时自动撤销全部注册项
+  - 实测踩坑：`.stl` / `.obj` 的默认 ProgID 被 Bambu Studio / Visual Studio 占着、或历史 UserChoice 指向失效 ProgID 时，Explorer 会绕开 per-ProgID 的 handler 直接回落文档图标；扩展到 `SystemFileAssociations` 后才稳定生效（`.ply` / `.off` / `.vtk` / `.gcode` 等干净扩展名只靠 per-ProgID 即可）
+  - CLSID 在 `src/thumb_id.rs` 单点定义，主程序与 DLL 共用；安装器 payload 增加 `dadaview_thumb.dll`，与 exe 同目录释放
+
+### 改进
+
+- `mesh3d::render_mesh_with_bg()`：渲染入口支持自定义背景色（缩略图用透明底，窗口/图标仍用深色底）
+- `mesh3d` 只依赖 `egui::Color32` 而非 `eframe`，缩略图 DLL 因此不必把 winit/wgpu 拖进资源管理器进程
+- `mesh3d` 测试样本路径兼容 `thumb/` 下编译（`CARGO_MANIFEST_DIR` 与 `../tests` 双候选）
+- 文件关联注册改为**逐格式容错**：某个扩展名写注册表失败只跳过该格式并汇总报错，不再中断其余格式
+- `dadaview.exe --register [--register-default]`：无界面注册入口，便于安装器 / 脚本 / 回归测试使用
+- 新增 `dadaview.exe --unregister`：清掉缩略图 handler 全部注册项；卸载器删文件前先调它，避免残留指向已删 DLL 的 CLSID
+- 启动时的关联迁移只针对模型格式，且 `--register` 也会跑一遍：图像格式的旧 `DaDaView.Image` 关联与系统缩略图行为完全不变
+
 ## [未发布] - 2026-10-23
 
 ### 新增

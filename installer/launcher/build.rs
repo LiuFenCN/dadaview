@@ -17,10 +17,15 @@ fn main() {
         .expect("launcher crate 应位于 <root>/installer/launcher")
         .to_path_buf();
 
-    let entries: [(String, PathBuf); 5] = [
+    let entries: [(String, PathBuf); 6] = [
         (
             "dadaview.exe".to_string(),
             root.join("target/release/dadaview.exe"),
+        ),
+        // 资源管理器缩略图 COM 服务器（3D 模型预览），必须与 exe 同目录
+        (
+            "dadaview_thumb.dll".to_string(),
+            root.join("target/release/dadaview_thumb.dll"),
         ),
         ("README.md".to_string(), root.join("README.md")),
         ("LICENSE".to_string(), root.join("LICENSE")),

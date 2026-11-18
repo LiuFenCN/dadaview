@@ -106,6 +106,13 @@ fn main() {
         None => fail("无法确定安装目录。"),
     };
 
+    // 0. 先让主程序反注册 3D 缩略图 handler（此时 exe 还在，之后才删目录），
+    //    否则会留下指向已删除 DLL 的 CLSID，资源管理器每次取模型缩略图都会加载失败
+    let _ = std::process::Command::new(install_dir.join("dadaview.exe"))
+        .arg("--unregister")
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
     // 1. 快捷方式
     if let Some(sm) = start_menu_dir() {
         let _ = std::fs::remove_dir_all(&sm);

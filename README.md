@@ -14,6 +14,7 @@
 - GIF 动图播放
 - 3D 模型查看：拖动旋转、滚轮缩放；交互时软件光栅化快速预览，静止后 GPU 渲染高清帧
 - 3D 贴图：GLB/glTF 的 baseColorTexture 在两条渲染路径上都会显示；支持二进制 FBX（Blender / SDK 导出）
+- 资源管理器缩略图：模型文件在「大图标 / 中等图标」视图下显示真实预览（`dadaview_thumb.dll` 作为 `IThumbnailProvider` 在资源管理器进程内用同一套软件光栅化渲染），解析失败时自动回落到格式文档图标
 - Image browsing with zoom, pan and folder paging (newest-modified first, matching Explorer)
 - Independent windows, per-window always-on-top, comic two-page mode, animated GIF
 - 3D preview with software rasterization while orbiting and GPU rendering when idle
@@ -63,6 +64,14 @@ cargo build --release --bin embed-icon                                 # embed-i
 
 文件关联随之按**每格式一个 ProgID**（`DaDaView.<ext>`）注册，`DefaultIcon` 指向各自的文档图标序号；清单一律以 `src/ext_icons.rs` 为准（`SUPPORTED_EXTS` 与 `DOC_ICON_EXTS` 同源，改格式只动一处 + 重跑 `gen_icons.py`）。程序启动时会静默迁移仍指向旧通用 ProgID（`DaDaView.Image`）的关联，用户无需手动重设。注意：文档图标只对「DaDaView 是默认打开方式」的格式生效；有缩略图时资源管理器仍显示缩略图。
 
+模型格式的**真实缩略图**由 `dadaview_thumb.dll` 提供（COM in-proc `IThumbnailProvider`，与 exe 同目录）。主程序启动 / `dadaview.exe --register` 时会：
+
+1. 写 `HKCU\Software\Classes\CLSID\{2B7C4E19-5A3D-4F62-9CE8-31075DB2A604}` → `InprocServer32`（`ThreadingModel=Apartment`），并把 CLSID 加入 `Shell Extensions\Approved`（否则资源管理器不加载非微软扩展）；
+2. 给每个模型格式的专属 ProgID 挂 `ShellEx\{e357fccd-a995-4576-b01f-234630154e96}`，同时挂到扩展名级 `SystemFileAssociations\.<ext>\ShellEx`——`.stl` / `.obj` 这类默认 ProgID 常被 Bambu Studio、Visual Studio 等占着，或历史 UserChoice 已失效，只有扩展名级才能保证资源管理器找到我们的 handler；
+3. 调 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 让资源管理器立即刷新。
+
+DLL 缺失（旧版安装、免安装包只复制了 exe）时会自动清除上述注册项，避免留下指向坏 DLL 的 handler。注册表缩略图缓存是**按文件**的，已缓存成图标的旧文件可能仍显示图标；复制一份新文件即可验证，或清理 `%LocalAppData%\Microsoft\Windows\Explorer\thumbcache_*.db`（需先退出资源管理器）。
+
 版本号由 `embed-icon` 从根 `Cargo.toml` 读取，因此升版本只需改那一处。手写 `VS_VERSIONINFO` 时注意：所有子块的 **padding 是相对整个块起始**（含 6 字节块头）对齐到 DWORD，漏算块头会让 Windows 完全读不到版本资源。
 
 窗口标题栏 / 任务栏图标则编译期内嵌（`src/main.rs` 的 `include_bytes!("../assets/dadaview-512.png")`），免安装版无需附带 assets 目录。
@@ -86,13 +95,17 @@ cargo build --release --manifest-path installer/uninstaller/Cargo.toml
 cargo build --release
 ./target/release/embed-icon.exe --doc-icons target/release/dadaview.exe
 
+# 2.5 缩略图 handler（3D 模型在资源管理器里显示真实预览）
+cargo build --release --manifest-path thumb/Cargo.toml
+cp thumb/target/release/dadaview_thumb.dll target/release/
+
 # 3. 安装器（build.rs 自动打包 payload.zip 并内嵌）
 cargo build --release --manifest-path installer/launcher/Cargo.toml
 ./target/release/embed-icon.exe installer/launcher/target/release/dadaview-setup.exe
 cp installer/launcher/target/release/dadaview-setup.exe dist/DaDaView-0.1.0-x64-setup.exe
 ```
 
-卸载流程：`dadaview-uninstall.exe` 删除快捷方式、卸载注册表项后，以隐藏 cmd 延迟移除整个安装目录。安装器的 payload 解压完整性有单元测试保障（`cargo test --manifest-path installer/launcher/Cargo.toml`）。
+卸载流程：`dadaview-uninstall.exe` 先调用 `dadaview.exe --unregister` 清掉 3D 缩略图 handler（避免留下指向已删 DLL 的 CLSID），再删除快捷方式、卸载注册表项，最后以隐藏 cmd 延迟移除整个安装目录。安装器的 payload 解压完整性有单元测试保障（`cargo test --manifest-path installer/launcher/Cargo.toml`）。
 
 > 历史上的 WiX/MSI 管线（`installer/dadaview.wxs`）已停用，文件保留作参考；重新启用需自行恢复 README 旧版说明。
 

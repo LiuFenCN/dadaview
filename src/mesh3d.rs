@@ -2,7 +2,7 @@
 //!
 //! 应用内解析，不依赖 Blender/FreeCAD 等第三方工具。
 
-use eframe::egui::Color32;
+use egui::Color32;
 use glam::{Mat4, Vec3};
 use std::path::Path;
 
@@ -3532,13 +3532,23 @@ pub fn render_mesh_ex(
     height: usize,
     fast: bool,
 ) -> Vec<Color32> {
+    render_mesh_with_bg(mesh, cam, width, height, fast, Color32::from_rgb(32, 34, 40))
+}
+
+/// 与 [`render_mesh_ex`] 相同，但可指定背景色。
+/// 资源管理器缩略图用 [`Color32::TRANSPARENT`] 出透明底，图标/窗口预览用深色底。
+pub fn render_mesh_with_bg(
+    mesh: &Mesh,
+    cam: &OrbitCamera,
+    width: usize,
+    height: usize,
+    fast: bool,
+    bg: Color32,
+) -> Vec<Color32> {
     let w = width.max(2);
     let h = height.max(2);
-    let mut pixels = vec![Color32::from_rgb(30, 32, 38); w * h];
+    let mut pixels = vec![bg; w * h];
     let mut depth = vec![f32::INFINITY; w * h];
-    pixels
-        .iter_mut()
-        .for_each(|p| *p = Color32::from_rgb(32, 34, 40));
 
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
         return pixels;
@@ -3790,9 +3800,18 @@ mod tests {
     use super::*;
 
     fn sample_path(name: &str) -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join(name)
+        // 同一份 mesh3d.rs 也编进 thumb/ 缩略图 crate，那里的 CARGO_MANIFEST_DIR
+        // 是 thumb/，测试样本在上一级 tests/
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            root.join("tests").join(name),
+            root.join("../tests").join(name),
+        ];
+        candidates
+            .iter()
+            .find(|p| p.is_file())
+            .cloned()
+            .unwrap_or_else(|| candidates[0].clone())
     }
 
     /// 贴图文件缺失的 glTF 仍应加载出几何，并报告缺失数量。

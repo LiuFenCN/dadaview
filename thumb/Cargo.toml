@@ -1,0 +1,36 @@
+[package]
+name = "dadaview-thumb"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "DaDaView Explorer thumbnail provider for 3D model files"
+
+[lib]
+name = "dadaview_thumb"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# 诊断用：把 DllGetClassObject / Initialize / GetThumbnail 调用写入 %TEMP%\dadaview_thumb.log
+# （发布版不要开启，避免每次取缩略图都多一次文件 IO）
+debug-log = []
+
+[dependencies]
+anyhow = "1.0"
+# 只为 Color32：mesh3d 的渲染入口用它，避免把 winit/wgpu 拖进 Explorer 进程
+egui = { version = "0.28", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+glam = "0.29"
+gltf = "1.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff", "gif", "ico"] }
+tobj = "4.0"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+# mesh3d 的单元测试用 serde_json 造样本
+serde_json = "1"
