@@ -27,9 +27,9 @@ use std::thread;
 
 use file_assoc::register_file_association;
 use imaging::{
-    ARROW_ZONE_H, ARROW_ZONE_W, AnimFrame, ModelRenderResult, PendingImage, PreloadedImage,
+    ARROW_ZONE_H, ARROW_ZONE_W, ModelRenderResult, PendingImage, PreloadedImage,
     adaptive_arrow_color, downsample_for_tint, image_dimensions_robust, in_arrow_zone,
-    load_anim_frames, load_image_async, preload_async,
+    load_image_async, preload_async,
 };
 use settings::{
     AppSettings, drag_binding_label, human_size, key_to_string, mini_size_pp, string_to_key,
@@ -80,6 +80,50 @@ fn sort_files(files: &mut Vec<PathBuf>, sort_by: &str) {
             .then_with(|| a.cmp(b))
         });
     }
+}
+
+#[derive(Clone, Copy)]
+struct FrameBar {
+    bounds: egui::Rect,
+    prev: egui::Rect,
+    play: egui::Rect,
+    seek: egui::Rect,
+    next: egui::Rect,
+}
+
+impl FrameBar {
+    fn new(screen: egui::Rect) -> Self {
+        let margin = 4.0_f32.min(screen.width() * 0.04).min(screen.height() * 0.04);
+        let available = screen.shrink(margin);
+        let w = available.width().min(236.0);
+        let h = available.height().min(32.0);
+        let bounds = egui::Rect::from_center_size(
+            egui::pos2(available.center().x, available.bottom() - h / 2.0),
+            egui::vec2(w, h),
+        );
+        let button = (w * 0.18).min(36.0);
+        let cell = |a, b| egui::Rect::from_x_y_ranges(
+            bounds.left() + a..=bounds.left() + b, bounds.y_range(),
+        );
+        Self { bounds, prev: cell(0.0, button), play: cell(button, 2.0 * button),
+            seek: cell(2.0 * button, w - button), next: cell(w - button, w) }
+    }
+}
+
+// 翻图热区和图标一起避开底栏；窄窗中左右热区也不跨越中线。
+fn page_arrows(screen: egui::Rect, bar: Option<FrameBar>) -> [egui::Rect; 2] {
+    [true, false].map(|left| {
+        let half = if left { screen.left()..=screen.center().x } else { screen.center().x..=screen.right() };
+        let side = egui::Rect::from_x_y_ranges(half, screen.y_range());
+        let inset = 20.0_f32.min(side.width() / 2.0);
+        let x = if left { screen.left() + inset } else { screen.right() - inset };
+        let mut hit = egui::Rect::from_center_size(egui::pos2(x, screen.center().y),
+            egui::vec2(ARROW_ZONE_W, ARROW_ZONE_H)).intersect(side);
+        if let Some(bar) = bar && hit.intersects(bar.bounds.expand(4.0)) {
+            hit.max.y = bar.bounds.top() - 4.0;
+        }
+        hit
+    })
 }
 
 // ─── 主应用 ───────────────────────────────────────
@@ -163,7 +207,9 @@ struct DaDaViewApp {
     deferred_resize_time: Option<f64>, // 翻页后延迟 resize 的时间戳
 
     // 多帧图片播放状态
-    anim_frames: Vec<AnimFrame>, // 所有动画帧
+    anim_frames: imaging::AnimFrames,
+    anim_loader: Option<imaging::AnimLoader>,
+    anim_target: Option<usize>, // 手动步进目标；anim_current 始终指向已显示帧
 
     anim_current: usize, // 当前帧索引
 
@@ -175,7 +221,7 @@ struct DaDaViewApp {
 
     anim_paused: bool, // 逐帧模式暂停
 
-    anim_timeline: bool, // 是否显示逐帧时间轴
+    anim_probe_since: Option<f64>, // 延后提示，普通静态图不闪烁
 
     always_on_top: bool, // 置顶开关
     should_close_next_frame: bool,
@@ -282,7 +328,9 @@ impl Default for DaDaViewApp {
 
             deferred_resize_time: None,
 
-            anim_frames: Vec::new(),
+            anim_frames: Default::default(),
+            anim_loader: None,
+            anim_target: None,
 
             anim_current: 0,
 
@@ -294,7 +342,7 @@ impl Default for DaDaViewApp {
 
             anim_paused: false,
 
-            anim_timeline: false,
+            anim_probe_since: None,
 
             always_on_top: false,
             should_close_next_frame: false,
@@ -554,9 +602,7 @@ impl DaDaViewApp {
 
         self.zoom = 1.0;
 
-        self.is_animated = false;
-
-        self.anim_frames.clear();
+        self.reset_animation();
 
         self.is_loading = true;
         self.refresh_info_cache();
@@ -681,9 +727,7 @@ impl DaDaViewApp {
 
             self.img_h = pending.orig_h;
 
-            self.is_loading = false;
-
-            self.start_animation(ctx);
+            if pending.animation_candidate { self.start_animation(ctx); }
 
             self.preload_neighbors();
         }
@@ -1071,6 +1115,7 @@ impl DaDaViewApp {
             *self.pending_second.lock().unwrap() = Some(PendingImage {
                 path: next_path,
                 pixels: pre.pixels,
+                animation_candidate: pre.animation_candidate,
 
                 tex_w: pre.tex_w,
 
@@ -1414,7 +1459,7 @@ impl DaDaViewApp {
 
             self.deferred_resize_time = Some(now + 1.0);
 
-            self.start_animation(ctx);
+            if pre.animation_candidate { self.start_animation(ctx); }
 
             self.preload_neighbors();
         } else {
@@ -1499,7 +1544,7 @@ impl DaDaViewApp {
 
             self.deferred_resize_time = Some(now + 1.0);
 
-            self.start_animation(ctx);
+            if pre.animation_candidate { self.start_animation(ctx); }
 
             self.preload_neighbors();
         } else {
@@ -1511,82 +1556,91 @@ impl DaDaViewApp {
 
     fn update_animation(&mut self, ctx: &egui::Context) {
         let ready = self.anim_pending.lock().unwrap().take();
+        if ready.is_some() { self.anim_probe_since = None; }
         match ready {
             Some(Ok(Some(frames))) => {
                 self.anim_frames = frames;
                 self.is_animated = true;
                 self.anim_current = 0;
                 // APNG 的默认预览图不一定是动画第一帧。
-                self.apply_anim_frame(ctx);
+                self.anim_target = Some(0);
             }
-            Some(Err(err)) => {
-                rfd::MessageDialog::new()
-                    .set_level(rfd::MessageLevel::Warning)
-                    .set_title("无法播放动画")
-                    .set_description(format!("{err}。已保留静态预览，不播放部分帧。"))
-                    .show();
-            }
+            Some(Err(err)) => self.animation_error(err),
             _ => {}
         }
-        if self.is_animated && !self.anim_paused {
-            let now = ctx.input(|i| i.time);
-            if now >= self.anim_next_time {
-                self.step_anim_frame(1, ctx);
-            }
+        if !self.is_animated { return; }
+        let now = ctx.input(|i| i.time);
+        if let Some(target) = self.anim_target {
+            self.apply_anim_frame(target, ctx);
+        } else if !self.anim_paused && now >= self.anim_next_time {
+            self.apply_anim_frame((self.anim_current + 1) % self.anim_frames.len(), ctx);
+        }
+        if self.is_animated && !self.anim_paused && self.anim_target.is_none() && self.anim_next_time > now {
+            // 显示当前帧期间预读下一帧。到时仍未就绪则由读取线程唤醒，不丢帧也不忙等。
+            let next = (self.anim_current + 1) % self.anim_frames.len();
+            if let Err(e) = self.anim_frames.get(next, ctx) { self.animation_error(e); return; }
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.anim_next_time - now));
         }
     }
 
+    fn animation_error(&mut self, err: anyhow::Error) {
+        self.reset_animation();
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("无法播放动画")
+            .set_description(format!("{err:#}。已保留当前画面，停止播放。"))
+            .show();
+    }
+
     fn reset_animation(&mut self) {
         self.anim_pending = Arc::default();
-        self.anim_frames.clear();
+        self.anim_frames = Default::default();
+        self.anim_target = None;
         self.anim_current = 0;
         self.is_animated = false;
         self.anim_paused = false;
-        self.anim_timeline = false;
+        self.anim_probe_since = None;
     }
 
     fn start_animation(&mut self, ctx: &egui::Context) {
         let Some(path) = self.current_path.as_ref() else { return };
-        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if !["gif", "webp", "png", "apng"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
-            return;
-        }
         let path = path.clone();
         // 即使重新打开同一路径，旧任务也不能向新槽发布结果。
         self.anim_pending = Arc::default();
-        let dest = Arc::downgrade(&self.anim_pending);
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let result = load_anim_frames(&path, || dest.strong_count() == 0);
-            if let Some(dest) = dest.upgrade() {
-                *dest.lock().unwrap() = Some(result);
-                ctx.request_repaint();
-            }
-        });
+        self.anim_probe_since = Some(ctx.input(|i| i.time));
+        ctx.request_repaint_after(std::time::Duration::from_millis(350));
+        let texture_limit = ctx.input(|i| i.max_texture_side as u32);
+        let queued = (|| {
+            let loader = match &mut self.anim_loader {
+                Some(loader) => loader,
+                slot @ None => slot.insert(imaging::AnimLoader::new()?),
+            };
+            loader.request(path, texture_limit, &self.anim_pending, ctx)
+        })();
+        if let Err(err) = queued {
+            self.anim_loader = None;
+            self.animation_error(err);
+        }
     }
 
     /// 逐帧步进（dir: -1=上一帧, 1=下一帧）
     fn step_anim_frame(&mut self, dir: i32, ctx: &egui::Context) {
-        if self.anim_frames.is_empty() {
-            return;
-        }
-
         let total = self.anim_frames.len();
-
-        let new_idx = if dir > 0 {
-            (self.anim_current + 1) % total
-        } else {
-            (self.anim_current + total - 1) % total
-        };
-
-        self.anim_current = new_idx;
-
-        self.apply_anim_frame(ctx);
+        if total == 0 { return; }
+        let from = self.anim_target.unwrap_or(self.anim_current);
+        let target = if dir > 0 { (from + 1) % total } else { (from + total - 1) % total };
+        self.anim_target = Some(target);
+        self.apply_anim_frame(target, ctx);
     }
 
-    fn apply_anim_frame(&mut self, ctx: &egui::Context) {
-        let frame = &self.anim_frames[self.anim_current];
+    fn apply_anim_frame(&mut self, index: usize, ctx: &egui::Context) {
+        let frame = match self.anim_frames.get(index, ctx) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(e) => { self.animation_error(e); return; }
+        };
+        self.anim_target = None;
+        self.anim_current = index;
 
         if let Some(texture) = self.current_texture.as_mut() {
             texture.set(frame.image.clone(), egui::TextureOptions::default());
@@ -2487,8 +2541,66 @@ impl DaDaViewApp {
     }
 }
 
-impl eframe::App for DaDaViewApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl DaDaViewApp {
+    fn frame_bar(&self, screen: egui::Rect) -> Option<FrameBar> {
+        (self.is_animated && self.anim_frames.len() > 1 && !self.is_minimized && !self.is_loading)
+            .then(|| FrameBar::new(screen))
+    }
+
+    fn toggle_playback(&mut self, ctx: &egui::Context) {
+        self.anim_paused = !self.anim_paused;
+        ctx.request_repaint();
+    }
+
+    fn paint_frame_bar(&mut self, ui: &mut egui::Ui, bar: FrameBar) {
+        let total = self.anim_frames.len();
+        ui.painter().rect_filled(bar.bounds, 5.0, Color32::from_gray(30));
+        for (rect, id, hint, step) in [
+            (bar.prev, "frame_prev", "上一帧", -1),
+            (bar.play, "frame_play", "播放 / 暂停", 0),
+            (bar.next, "frame_next", "下一帧", 1),
+        ] {
+            let response = ui.interact(rect, egui::Id::new(id), egui::Sense::click()).on_hover_text(hint);
+            if response.clicked() {
+                if step == 0 {
+                    self.toggle_playback(ui.ctx());
+                } else {
+                    self.anim_paused = true;
+                    self.step_anim_frame(step, ui.ctx());
+                }
+            }
+            let icon = match step {
+                -1 => "‹", 1 => "›", _ if self.anim_paused => "▶", _ => "Ⅱ",
+            };
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect.shrink(1.0), 4.0, Color32::from_gray(if response.hovered() { 95 } else { 57 }));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, icon,
+                egui::FontId::proportional(20.0_f32.min(rect.width())), Color32::WHITE);
+        }
+        let seek = ui.interact(bar.seek, egui::Id::new("frame_seek"), egui::Sense::click_and_drag())
+            .on_hover_text("点击或拖动选择帧");
+        if (seek.clicked() || seek.dragged()) && let Some(pos) = seek.interact_pointer_pos() {
+            let fraction = egui::remap_clamp(pos.x, bar.seek.x_range(), 0.0..=1.0);
+            let index = (fraction * (total - 1) as f32).round() as usize;
+            self.anim_paused = true;
+            if self.anim_target.unwrap_or(self.anim_current) != index {
+                self.anim_target = Some(index);
+                self.apply_anim_frame(index, ui.ctx());
+            }
+        }
+        let painter = ui.painter_at(bar.seek);
+        let label = format!("{}/{}", self.anim_current + 1, total);
+        let size = 15.0_f32.min(bar.seek.width() / (label.len() as f32 * 0.65));
+        painter.text(bar.seek.center(), egui::Align2::CENTER_CENTER, label,
+            egui::FontId::monospace(size), Color32::WHITE);
+        let track = bar.seek.shrink(2.0);
+        let y = track.bottom();
+        let x = egui::lerp(track.x_range(), self.anim_current as f32 / (total - 1) as f32);
+        painter.hline(track.x_range(), y, (2.0, Color32::GRAY));
+        painter.circle_filled(egui::pos2(x, y), 2.0, Color32::LIGHT_BLUE);
+    }
+
+    fn update_view(&mut self, ctx: &egui::Context) {
         if !self.round_corners_applied {
             self.round_corners_applied = true;
 
@@ -2594,39 +2706,11 @@ impl eframe::App for DaDaViewApp {
 
         // 提前计算 UI 控件区域（用于保护拖拽/双击）
 
-        let control_areas: Vec<egui::Rect> = {
-            let mut areas = Vec::new();
-
-            if has_multiple && has_img {
-                areas.push(egui::Rect::from_center_size(
-                    egui::pos2(screen_rect.left() + 20.0, screen_rect.center().y),
-                    egui::vec2(ARROW_ZONE_W, ARROW_ZONE_H),
-                ));
-
-                areas.push(egui::Rect::from_center_size(
-                    egui::pos2(screen_rect.right() - 20.0, screen_rect.center().y),
-                    egui::vec2(ARROW_ZONE_W, ARROW_ZONE_H),
-                ));
-            }
-
-            if self.is_animated && self.anim_frames.len() > 1 && !self.is_minimized {
-                // GIF 帧步进按钮 + 帧数（底部居中区域）
-
-                let bottom_y = screen_rect.bottom() - 24.0;
-
-                let center_x = screen_rect.center().x;
-
-                areas.push(egui::Rect::from_center_size(
-                    egui::pos2(center_x, bottom_y),
-                    egui::vec2(220.0, 36.0),
-                ));
-            }
-
-            areas
-        };
-
-        let in_control =
-            |pos: egui::Pos2| -> bool { control_areas.iter().any(|r| r.contains(pos)) };
+        let bar = self.frame_bar(screen_rect);
+        let arrows = (has_multiple && has_img && !self.is_minimized && !self.is_loading)
+            .then(|| page_arrows(screen_rect, bar));
+        let in_control = |pos| bar.is_some_and(|b| b.bounds.contains(pos))
+            || arrows.is_some_and(|pair| pair.iter().any(|r| r.contains(pos)));
 
         ctx.input(|i| {
             if i.pointer.secondary_pressed() {
@@ -2819,13 +2903,13 @@ impl eframe::App for DaDaViewApp {
             }
         }
 
-        // 空格键：播放/暂停 GIF（全局生效）
+        // 空格键与工具条共用播放/暂停操作。
 
         if ctx.input(|i| i.key_pressed(egui::Key::Space))
             && self.is_animated
             && self.anim_frames.len() > 1
         {
-            self.anim_paused = !self.anim_paused;
+            self.toggle_playback(ctx);
         }
 
         // F 键：自适应缩放（3D 下复位相机）
@@ -3136,182 +3220,30 @@ impl eframe::App for DaDaViewApp {
                         );
                     }
 
-                    // GIF 帧数指示（底部居中）+ 逐帧步进按钮
-
-                    if self.is_animated
-                        && self.anim_frames.len() > 1
-                        && !self.is_minimized
-                        && !self.is_loading
-                    {
-                        let total = self.anim_frames.len();
-
-                        let frame_num = self.anim_current + 1;
-
-                        let center_x = rect.center().x;
-
-                        let bottom_y = rect.bottom() - 24.0;
-
-                        // 左步进按钮
-
-                        let step_l_rect = egui::Rect::from_center_size(
-                            egui::pos2(center_x - 80.0, bottom_y),
-                            egui::vec2(36.0, 28.0),
-                        );
-
-                        ui.painter_at(rect).text(
-                            step_l_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "◀",
-                            egui::FontId::proportional(18.0),
-                            Color32::from_rgba_premultiplied(100, 180, 255, 230),
-                        );
-
-                        if ui
-                            .interact(
-                                step_l_rect,
-                                egui::Id::new("gif_step_prev"),
-                                egui::Sense::click(),
-                            )
-                            .clicked()
-                        {
-                            self.anim_paused = true;
-
-                            self.step_anim_frame(-1, ctx);
-                        }
-
-                        // 帧数文字（带半透明背景框，确保在任何背景下可读）
-
-                        let (info, info_color) = if self.anim_paused {
-                            (format!("{} / {}", frame_num, total), Color32::WHITE)
-                        } else {
-                            (
-                                format!("{} / {}", frame_num, total),
-                                Color32::from_rgba_premultiplied(200, 200, 200, 230),
-                            )
-                        };
-
-                        // 背景框
-                        let bg_rect = egui::Rect::from_center_size(
-                            egui::pos2(center_x, bottom_y),
-                            egui::vec2(110.0, 34.0),
-                        );
-                        ui.painter_at(rect).rect_filled(
-                            bg_rect,
-                            6.0,
-                            Color32::from_rgba_premultiplied(0, 0, 0, 180),
-                        );
-                        ui.painter_at(rect).rect_stroke(
-                            bg_rect,
-                            1.0,
-                            egui::Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_premultiplied(255, 255, 255, 60),
-                            ),
-                        );
-
-                        // 文字
-                        ui.painter_at(rect).text(
-                            bg_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            &info,
-                            egui::FontId::proportional(22.0),
-                            info_color,
-                        );
-
-                        // 右步进按钮
-
-                        let step_r_rect = egui::Rect::from_center_size(
-                            egui::pos2(center_x + 80.0, bottom_y),
-                            egui::vec2(36.0, 28.0),
-                        );
-
-                        ui.painter_at(rect).text(
-                            step_r_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "▶",
-                            egui::FontId::proportional(18.0),
-                            Color32::from_rgba_premultiplied(100, 180, 255, 230),
-                        );
-
-                        if ui
-                            .interact(
-                                step_r_rect,
-                                egui::Id::new("gif_step_next"),
-                                egui::Sense::click(),
-                            )
-                            .clicked()
-                        {
-                            self.anim_paused = true;
-
-                            self.step_anim_frame(1, ctx);
-                        }
+                    let bar = self.frame_bar(screen_rect);
+                    if let Some(bar) = bar {
+                        self.paint_frame_bar(ui, bar);
+                    } else if !self.is_minimized && self.anim_probe_since.is_some_and(|t| ctx.input(|i| i.time) - t >= 0.35) {
+                        let area = FrameBar::new(screen_rect).bounds;
+                        let p = ui.painter_at(area);
+                        p.rect_filled(area, 6.0, Color32::from_black_alpha(200));
+                        p.text(area.center(), egui::Align2::CENTER_CENTER, "正在准备逐帧预览…", egui::FontId::proportional(12.0), Color32::WHITE);
                     }
 
-                    if has_multiple && !self.is_minimized && !self.is_loading {
-                        let arrow_y = rect.center().y;
-
-                        let lp = egui::pos2(rect.left() + 20.0, arrow_y);
-
-                        let rp = egui::pos2(rect.right() - 20.0, arrow_y);
-
-                        let left_color = adaptive_arrow_color(
-                            &self.current_pixels,
-                            self.current_tex_size,
-                            self.img_w,
-                            self.img_h,
-                            self.zoom,
-                            rect,
-                            lp,
-                        );
-
-                        let right_color = adaptive_arrow_color(
-                            &self.current_pixels,
-                            self.current_tex_size,
-                            self.img_w,
-                            self.img_h,
-                            self.zoom,
-                            rect,
-                            rp,
-                        );
-
-                        ui.painter_at(rect).text(
-                            lp,
-                            egui::Align2::CENTER_CENTER,
-                            "◀",
-                            egui::FontId::proportional(36.0),
-                            left_color,
-                        );
-
-                        let lh = egui::Rect::from_center_size(
-                            lp,
-                            egui::vec2(ARROW_ZONE_W, ARROW_ZONE_H),
-                        );
-
-                        if ui
-                            .interact(lh, egui::Id::new("left"), egui::Sense::click())
-                            .clicked()
+                    if has_img && has_multiple && !self.is_minimized && !self.is_loading {
+                        for ((id, symbol), hit) in [("left", "◀"), ("right", "▶")]
+                            .into_iter().zip(page_arrows(screen_rect, bar))
                         {
-                            self.prev_img(ctx);
-                        }
+                            if !hit.is_positive() { continue; }
+                            let center = hit.center();
 
-                        ui.painter_at(rect).text(
-                            rp,
-                            egui::Align2::CENTER_CENTER,
-                            "▶",
-                            egui::FontId::proportional(36.0),
-                            right_color,
-                        );
-
-                        let rh = egui::Rect::from_center_size(
-                            rp,
-                            egui::vec2(ARROW_ZONE_W, ARROW_ZONE_H),
-                        );
-
-                        if ui
-                            .interact(rh, egui::Id::new("right"), egui::Sense::click())
-                            .clicked()
-                        {
-                            self.next_img(ctx);
+                            let color = adaptive_arrow_color(&self.current_pixels, self.current_tex_size,
+                                self.img_w, self.img_h, self.zoom, rect, center);
+                            ui.painter_at(hit).text(center, egui::Align2::CENTER_CENTER, symbol,
+                                egui::FontId::proportional(36.0_f32.min(hit.height())), color);
+                            if ui.interact(hit, egui::Id::new(id), egui::Sense::click()).clicked() {
+                                if id == "left" { self.prev_img(ctx); } else { self.next_img(ctx); }
+                            }
                         }
                     }
                 });
@@ -3322,6 +3254,13 @@ impl eframe::App for DaDaViewApp {
         if self.show_settings {
             self.paint_settings(ctx);
         }
+    }
+
+}
+
+impl eframe::App for DaDaViewApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_view(ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -3468,14 +3407,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn animation_tests_toolbar_pointer_events() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 80.0));
+        let bar = FrameBar::new(screen);
+        assert!(screen.contains_rect(bar.bounds));
+        for hit in page_arrows(screen, Some(bar)) {
+            assert!(hit.is_positive() && !hit.intersects(bar.bounds));
+        }
+        for (format, frames) in imaging::animation_tests::toolbar_fixtures() {
+            let ctx = egui::Context::default();
+            let texture = ctx.load_texture("预览", egui::ColorImage::new([1, 1], Color32::BLACK), Default::default());
+            let mut app = DaDaViewApp {
+                current_texture: Some(texture), img_w: 1, img_h: 1,
+                image_files: vec!["a".into(), "b".into()], round_corners_applied: true,
+                ..Default::default()
+            };
+            let tick = |app: &mut DaDaViewApp, time, events| {
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+                let out = ctx.run(input, |ctx| app.update_view(ctx));
+                assert!(!out.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::StartDrag))), "{format} 误拖窗");
+                assert_eq!(app.current_index, 0, "{format} 误翻图");
+                assert!(!app.is_minimized);
+                out.shapes.into_iter().filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) if s.clip_rect.contains(t.pos) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            let click = |app: &mut DaDaViewApp, time, pos| {
+                tick(app, time, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
+                tick(app, time + 0.001, vec![button(pos, false)])
+            };
+            // 先渲染静态预览，再让真实解码出的帧经生产入口接管它。
+            let labels = tick(&mut app, 0.0, vec![]);
+            assert!(app.frame_bar(screen).is_none() && !labels.iter().any(|s| s == "Ⅱ"));
+            *app.anim_pending.lock().unwrap() = Some(Ok(Some(frames)));
+            let labels = tick(&mut app, 0.01, vec![]);
+            for label in ["‹", "Ⅱ", "1/2", "›"] {
+                assert!(labels.iter().any(|s| s == label), "{format} 缺少 {label}");
+            }
+            click(&mut app, 0.02, bar.play.center());
+            tick(&mut app, 1.0, vec![]);
+            assert_eq!((app.anim_paused, app.anim_current), (true, 0), "{format}");
+            click(&mut app, 1.001, bar.play.center());
+            tick(&mut app, 1.003, vec![]);
+            assert_eq!((app.anim_paused, app.anim_current), (false, 1), "{format} 未恢复播放");
+            let labels = click(&mut app, 1.004, bar.next.center());
+            assert_eq!((app.anim_paused, app.anim_current), (true, 0), "{format}");
+            assert!(labels.iter().any(|s| s == "1/2"));
+            click(&mut app, 1.008, bar.play.center());
+            let labels = click(&mut app, 1.012, bar.prev.center());
+            assert_eq!((app.anim_paused, app.anim_current), (true, 1), "{format}");
+            assert!(labels.iter().any(|s| s == "2/2"));
+            let start = bar.seek.left_center() + egui::vec2(3.0, 0.0);
+            let end = bar.seek.right_center() - egui::vec2(3.0, 0.0);
+            click(&mut app, 1.02, start);
+            assert_eq!(app.anim_current, 0);
+            tick(&mut app, 1.1, vec![egui::Event::PointerMoved(start), button(start, true)]);
+            tick(&mut app, 1.2, vec![egui::Event::PointerMoved(end)]);
+            tick(&mut app, 1.3, vec![button(end, false)]);
+            assert_eq!((app.anim_paused, app.anim_current), (true, 1), "{format} 拖动选帧失败");
+        }
+    }
+
+    #[test]
     fn animation_tests_upload_only_on_changes_and_ignore_old_result() {
         let ctx = egui::Context::default();
         let texture = ctx.load_texture("预览", egui::ColorImage::new([1, 1], Color32::BLACK), Default::default());
         let id = texture.id();
         let mut app = DaDaViewApp { current_texture: Some(texture), ..Default::default() };
-        let frames = || [Color32::RED, Color32::BLUE].map(|color| AnimFrame {
+        let frames = || imaging::AnimFrames::resident([Color32::RED, Color32::BLUE].map(|color| imaging::AnimFrame {
             image: Arc::new(egui::ColorImage::new([1, 1], color)), delay_ms: 100,
-        }).into_iter().collect();
+        }).into_iter().collect());
         let tick = |app: &mut DaDaViewApp, time, step| {
             let input = egui::RawInput { time: Some(time), ..Default::default() };
             let output = ctx.run(input, |ctx| {
@@ -3507,6 +3512,7 @@ mod tests {
     fn pre(path: &str) -> PreloadedImage {
         PreloadedImage {
             path: PathBuf::from(path),
+            animation_candidate: false,
             tex_w: 1,
             tex_h: 1,
             pixels: Vec::new(),

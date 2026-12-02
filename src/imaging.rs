@@ -4,7 +4,10 @@ use eframe::egui;
 use egui::Color32;
 use image::imageops::FilterType;
 use image::{AnimationDecoder, DynamicImage};
+use anyhow::Context as _;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -19,6 +22,7 @@ pub(crate) const ARROW_ZONE_H: f32 = 100.0;
 
 pub(crate) struct PendingImage {
     pub(crate) path: PathBuf,
+    pub(crate) animation_candidate: bool,
 
     pub(crate) pixels: Vec<Color32>,
 
@@ -35,6 +39,7 @@ pub(crate) struct PendingImage {
 
 pub(crate) struct PreloadedImage {
     pub(crate) path: PathBuf,
+    pub(crate) animation_candidate: bool,
 
     pub(crate) tex_w: usize,
 
@@ -48,6 +53,7 @@ pub(crate) struct PreloadedImage {
 }
 
 /// 动画帧
+#[derive(Clone)]
 pub(crate) struct AnimFrame {
     pub(crate) image: Arc<egui::ColorImage>,
     pub(crate) delay_ms: u32,
@@ -56,16 +62,20 @@ pub(crate) struct AnimFrame {
 pub(crate) type ModelRenderResult = (usize, usize, Vec<Color32>, bool);
 
 pub(crate) fn resize_for_texture(img: DynamicImage) -> DynamicImage {
+    fit_texture(img, MAX_TEXTURE_DIM)
+}
+
+fn fit_texture(img: DynamicImage, limit: u32) -> DynamicImage {
     let max_dim = img.width().max(img.height());
 
-    if max_dim > MAX_TEXTURE_DIM {
-        let scale = MAX_TEXTURE_DIM as f32 / max_dim as f32;
+    if max_dim > limit {
+        let scale = limit as f32 / max_dim as f32;
 
         let nw = (img.width() as f32 * scale).round() as u32;
 
         let nh = (img.height() as f32 * scale).round() as u32;
 
-        img.resize_exact(nw, nh, FilterType::Triangle)
+        img.resize_exact(nw.max(1), nh.max(1), FilterType::Triangle)
     } else {
         img
     }
@@ -114,20 +124,10 @@ pub(crate) fn downsample_for_tint(
 /// 用内容嗅探打开图片，避免扩展名不匹配导致解码失败（如QQ截图保存为.jpg但实际是PNG）
 pub(crate) fn open_image_robust(
     path: &std::path::Path,
-) -> Result<image::DynamicImage, image::ImageError> {
-    // 先尝试按扩展名打开（快）
-
-    match image::open(path) {
-        Ok(img) => Ok(img),
-
-        Err(_) => {
-            // 扩展名匹配失败，用 with_guessed_format 按内容嗅探
-
-            image::ImageReader::open(path)?
-                .with_guessed_format()?
-                .decode()
-        }
-    }
+) -> Result<(image::DynamicImage, bool), image::ImageError> {
+    let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let candidate = matches!(reader.format(), Some(image::ImageFormat::Gif | image::ImageFormat::WebP | image::ImageFormat::Png));
+    Ok((reader.decode()?, candidate))
 }
 
 /// 用内容嗅探获取图片尺寸，避免扩展名不匹配
@@ -156,7 +156,7 @@ pub(crate) fn load_image_async(
     thread::spawn(move || {
         if Arc::strong_count(&dest) == 1 { return; }
         match open_image_robust(&path) {
-        Ok(img) => {
+        Ok((img, animation_candidate)) => {
             if Arc::strong_count(&dest) == 1 { return; }
             let orig_w = img.width() as usize;
 
@@ -174,6 +174,7 @@ pub(crate) fn load_image_async(
 
             *dest.lock().unwrap() = Some(PendingImage {
                 path: path.clone(),
+                animation_candidate,
                 pixels,
                 tex_w: tw,
                 tex_h: th,
@@ -190,18 +191,139 @@ pub(crate) fn load_image_async(
     });
 }
 
-const MAX_ANIM_FRAMES: usize = 2048;
-const MAX_ANIM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CANVAS_BYTES: u64 = 128 << 20;
+#[derive(Clone, Copy)]
+struct AnimLimits { resident_frames: usize, memory: usize, disk: u64 }
+// 极小帧也有独立的堆分配；达到常驻条目上限后继续写盘，不截断动画。
+const ANIM_LIMITS: AnimLimits = AnimLimits { resident_frames: 100_000, memory: 128 << 20, disk: 8 << 30 };
 
-pub(crate) type AnimResult = anyhow::Result<Option<Vec<AnimFrame>>>;
+#[derive(Default)]
+pub(crate) struct AnimFrames {
+    memory: Vec<AnimFrame>,
+    disk: Option<DiskFrames>,
+}
 
-pub(crate) fn load_anim_frames(path: &std::path::Path, cancelled: impl Fn() -> bool) -> AnimResult {
-    let reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    decode_animation(reader, cancelled, MAX_ANIM_FRAMES, MAX_ANIM_BYTES)
+struct DiskFrames {
+    count: usize,
+    requests: mpsc::SyncSender<(usize, egui::Context)>,
+    results: mpsc::Receiver<std::io::Result<AnimFrame>>,
+    reading: Option<usize>,
+    cached: Option<(usize, AnimFrame)>,
+}
+
+impl DiskFrames {
+    fn start(mut file: std::fs::File, size: [usize; 2], count: usize) -> anyhow::Result<Self> {
+        let (requests, work) = mpsc::sync_channel::<(usize, egui::Context)>(1);
+        let (done, results) = mpsc::sync_channel(1);
+        let stride = size[0] * size[1] * 4;
+        // 定长记录：4 字节帧时长 + 原始 RGBA。无需随磁盘帧数增长的内存索引。
+        let record_bytes = stride as u64 + 4;
+        // 丢弃 requests 即停止；文件句柄仅归工作线程所有，关闭时系统删除文件。
+        thread::Builder::new().name("anim-reader".into()).spawn(move || {
+            let mut rgba = Vec::new();
+            while let Ok((index, ctx)) = work.recv() {
+                let read = (|| {
+                    file.seek(SeekFrom::Start(index as u64 * record_bytes))?;
+                    let mut delay = [0; 4];
+                    file.read_exact(&mut delay)?;
+                    rgba.resize(stride, 0);
+                    file.read_exact(&mut rgba)?;
+                    Ok(AnimFrame {
+                        image: Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, &rgba)),
+                        delay_ms: u32::from_le_bytes(delay),
+                    })
+                })();
+                let failed = read.is_err();
+                if done.send(read).is_err() { break; }
+                ctx.request_repaint();
+                if failed { break; } // 不等 UI 处理错误就关闭临时文件。
+            }
+        }).context("无法启动动画帧读取线程")?;
+        Ok(Self { count, requests, results, reading: None, cached: None })
+    }
+
+    fn get(&mut self, index: usize, ctx: &egui::Context) -> anyhow::Result<Option<AnimFrame>> {
+        if let Some(old) = self.reading {
+            match self.results.try_recv() {
+                Ok(result) => {
+                    self.reading = None;
+                    self.cached = Some((old, result.context("读取动画临时文件失败")?));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("动画读取线程已退出"),
+            }
+        }
+        if let Some((i, frame)) = &self.cached && *i == index { return Ok(Some(frame.clone())); }
+        if self.reading.is_none() {
+            self.requests.try_send((index, ctx.clone())).context("无法请求动画帧")?;
+            self.reading = Some(index);
+        }
+        Ok(None)
+    }
+}
+
+impl AnimFrames {
+    pub(crate) fn len(&self) -> usize { self.memory.len() + self.disk.as_ref().map_or(0, |d| d.count) }
+
+    pub(crate) fn get(&mut self, index: usize, ctx: &egui::Context) -> anyhow::Result<Option<AnimFrame>> {
+        if let Some(frame) = self.memory.get(index) { return Ok(Some(frame.clone())); }
+        anyhow::ensure!(index < self.len(), "动画帧索引越界：{index}");
+        self.disk.as_mut().unwrap().get(index - self.memory.len(), ctx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident(frames: Vec<AnimFrame>) -> Self { Self { memory: frames, disk: None } }
+}
+
+pub(crate) type AnimResult = anyhow::Result<Option<AnimFrames>>;
+
+struct AnimRequest {
+    path: PathBuf,
+    texture_limit: u32,
+    dest: std::sync::Weak<Mutex<Option<AnimResult>>>,
+    ctx: egui::Context,
+}
+
+pub(crate) struct AnimLoader {
+    latest: Arc<Mutex<Option<AnimRequest>>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl AnimLoader {
+    pub(crate) fn new() -> anyhow::Result<Self> {
+        let latest = Arc::new(Mutex::new(None::<AnimRequest>));
+        let pending = latest.clone();
+        let (wake, work) = mpsc::sync_channel(1);
+        thread::Builder::new().name("anim-decoder".into()).spawn(move || {
+            while work.recv().is_ok() {
+                let request = pending.lock().unwrap().take();
+                let Some(AnimRequest { path, texture_limit, dest, ctx }) = request else { continue };
+                let cancelled = || dest.strong_count() == 0;
+                if cancelled() { continue; }
+                let result = std::fs::File::open(path).map_err(anyhow::Error::from).and_then(|file| {
+                    decode_animation(std::io::BufReader::new(file), cancelled, ANIM_LIMITS, texture_limit)
+                });
+                if let Some(slot) = dest.upgrade() {
+                    *slot.lock().unwrap() = Some(result);
+                    ctx.request_repaint();
+                }
+            }
+        }).context("无法启动动画解码线程")?;
+        Ok(Self { latest, wake })
+    }
+
+    pub(crate) fn request(&self, path: PathBuf, texture_limit: u32, dest: &Arc<Mutex<Option<AnimResult>>>, ctx: &egui::Context) -> anyhow::Result<()> {
+        // 只保留最新路径。信道满表示已有唤醒通知，不需要阻塞或再开线程。
+        *self.latest.lock().unwrap() = Some(AnimRequest { path, texture_limit, dest: Arc::downgrade(dest), ctx: ctx.clone() });
+        match self.wake.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(())) => anyhow::bail!("动画解码线程已退出"),
+        }
+    }
 }
 
 fn decode_animation<R: std::io::BufRead + std::io::Seek>(
-    reader: R, cancelled: impl Fn() -> bool, max_frames: usize, max_bytes: usize,
+    reader: R, cancelled: impl Fn() -> bool, limits: AnimLimits, texture_limit: u32,
 ) -> AnimResult {
     use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
     use image::ImageFormat;
@@ -213,7 +335,7 @@ fn decode_animation<R: std::io::BufRead + std::io::Seek>(
     // 动画解码器先合成原尺寸画布再缩放，尤其 WebP 不会自行限制这次分配。
     let check_canvas = |decoder: &dyn image::ImageDecoder| -> anyhow::Result<()> {
         let (w, h) = decoder.dimensions();
-        anyhow::ensure!(u64::from(w) * u64::from(h) <= (MAX_ANIM_BYTES / 4) as u64,
+        anyhow::ensure!(u64::from(w) * u64::from(h) <= MAX_CANVAS_BYTES / 4,
             "动画原始画布 {w} × {h} 超过 128 MiB 解码上限");
         Ok(())
     };
@@ -238,31 +360,48 @@ fn decode_animation<R: std::io::BufRead + std::io::Seek>(
         _ => return Ok(None),
     };
 
-    let mut frames = Vec::new();
-    let mut remaining = max_bytes;
+    let mut memory = Vec::new();
+    let mut remaining = limits.memory;
+    let mut spool = None;
+    let mut disk_count = 0;
+    let mut size = [0; 2];
+    let mut written = 0u64;
     while !cancelled() {
         let Some(frame) = iter.next() else {
-            return Ok((frames.len() > 1).then_some(frames));
+            if memory.len() + disk_count < 2 { return Ok(None); }
+            let disk = spool.map(|file| DiskFrames::start(file, size, disk_count)).transpose()?;
+            return Ok(Some(AnimFrames { memory, disk }));
         };
         let frame = frame?;
-        anyhow::ensure!(frames.len() < max_frames, "动画超过帧数上限（{max_frames} 帧）");
         let (n, d) = frame.delay().numer_denom_ms();
         let delay_ms = n.checked_div(d).filter(|&ms| ms > 0).unwrap_or(100);
-        let buffer = resize_for_texture(DynamicImage::ImageRgba8(frame.into_buffer())).into_rgba8();
-        remaining = remaining.checked_sub(buffer.as_raw().len()).ok_or_else(|| {
-            anyhow::anyhow!("动画超过帧缓存上限（{} MiB）", max_bytes / (1024 * 1024))
-        })?;
-        let size = [buffer.width() as usize, buffer.height() as usize];
-        frames.push(AnimFrame {
-            image: Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, &buffer)),
-            delay_ms,
-        });
+        let buffer = fit_texture(DynamicImage::ImageRgba8(frame.into_buffer()), texture_limit).into_rgba8();
+        let dims = [buffer.width() as usize, buffer.height() as usize];
+        if size == [0; 2] { size = dims; }
+        anyhow::ensure!(size == dims, "动画合成帧的画布尺寸不一致");
+        let bytes = buffer.as_raw().len();
+        if spool.is_none() && bytes <= remaining && memory.len() < limits.resident_frames {
+            remaining -= bytes;
+            memory.push(AnimFrame {
+                image: Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, &buffer)), delay_ms,
+            });
+        } else {
+            let record_bytes = bytes as u64 + 4;
+            anyhow::ensure!(record_bytes <= limits.disk - written,
+                "动画超过临时文件上限（{} MiB）", limits.disk >> 20);
+            if spool.is_none() { spool = Some(tempfile::tempfile().context("创建动画临时文件失败")?); }
+            let file = spool.as_mut().unwrap();
+            file.write_all(&delay_ms.to_le_bytes()).and_then(|()| file.write_all(&buffer))
+                .context("写入动画临时文件失败，请检查可用磁盘空间")?;
+            written += record_bytes;
+            disk_count += 1;
+        }
     }
     Ok(None)
 }
 
 #[cfg(test)]
-mod animation_tests {
+pub(crate) mod animation_tests {
     use super::*;
     use std::io::Cursor;
 
@@ -285,16 +424,162 @@ mod animation_tests {
     }
 
     #[test]
+    fn renamed_webp_is_an_animation_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renamed.jpg");
+        std::fs::write(&path, bytes(WEBP)).unwrap();
+        let (preview, candidate) = open_image_robust(&path).unwrap();
+        assert_eq!((preview.width(), preview.height()), (1, 1));
+        assert!(candidate);
+    }
+
+    pub(crate) fn toolbar_fixtures() -> [(&'static str, AnimFrames); 3] {
+        [("WebP", WEBP), ("GIF", GIF), ("APNG", APNG)].map(|(name, fixture)| {
+            let frames = decode_animation(Cursor::new(bytes(fixture)), || false, ANIM_LIMITS, 2048)
+                .unwrap().unwrap();
+            (name, frames)
+        })
+    }
+
+    fn read_frame(frames: &mut AnimFrames, index: usize) -> AnimFrame {
+        let ctx = egui::Context::default();
+        // 仅测试等待工作线程；生产路径由 request_repaint 唤醒。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(frame) = frames.get(index, &ctx).unwrap() { return frame; }
+            assert!(std::time::Instant::now() < deadline, "等待读帧超时");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
     fn decodes_two_distinct_frames_and_delays() {
         for fixture in [WEBP, APNG, GIF] {
-            let frames = decode_animation(Cursor::new(bytes(fixture)), || false, 2, 8).unwrap().unwrap();
-            assert_eq!(frames.len(), 2);
-            for (frame, (color, delay)) in frames.iter().zip([(Color32::RED, 40), (Color32::BLUE, 90)]) {
-                assert_eq!(frame.image.size, [1, 1]);
-                assert_eq!(frame.image.pixels, [color]);
-                assert_eq!(frame.delay_ms, delay);
+            for memory in [0, 4, 8] {
+                let limits = AnimLimits { memory, ..ANIM_LIMITS };
+                let mut frames = decode_animation(Cursor::new(bytes(fixture)), || false, limits, 2048).unwrap().unwrap();
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames.memory.len(), memory / 4);
+                for i in [1, 0, 1, 0] {
+                    let frame = read_frame(&mut frames, i);
+                    assert_eq!(frame.image.size, [1, 1]);
+                    assert_eq!(frame.image.pixels, [[Color32::RED, Color32::BLUE][i]]);
+                    assert_eq!(frame.delay_ms, [40, 90][i]);
+                }
             }
         }
+    }
+
+    fn tiled_gif(canvas: u16, count: usize) -> Vec<u8> {
+        // 扩大逻辑画布，重复 1×1 更新块；解码器仍须产出每帧的完整合成画面。
+        let src = bytes(GIF);
+        let marker = [0x21, 0xf9, 4];
+        let starts: Vec<_> = src.windows(3).enumerate().filter(|(_, w)| *w == marker).map(|(i, _)| i).collect();
+        let mut gif = src[..starts[0]].to_vec();
+        gif[6..8].copy_from_slice(&canvas.to_le_bytes());
+        gif[8..10].copy_from_slice(&canvas.to_le_bytes());
+        for i in 0..count {
+            gif.extend_from_slice(if i % 2 == 0 { &src[starts[0]..starts[1]] } else { &src[starts[1]..src.len()-1] });
+        }
+        gif.push(0x3b);
+        gif
+    }
+
+    #[test]
+    fn crosses_both_old_limits_with_production_budgets() {
+        for (canvas, count, resident) in [(1, 2051, 2051), (512, 131, 128)] {
+            let mut frames = decode_animation(Cursor::new(tiled_gif(canvas, count)), || false, ANIM_LIMITS, 2048).unwrap().unwrap();
+            assert_eq!((frames.len(), frames.memory.len()), (count, resident));
+            for i in [count-1, 0, count-2, 1, count-1] {
+                let frame = read_frame(&mut frames, i);
+                assert_eq!(frame.image.size, [canvas as usize; 2]);
+                assert_eq!(frame.image.pixels[0], [Color32::RED, Color32::BLUE][i % 2]);
+                assert_eq!(frame.delay_ms, [40, 90][i % 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_frames_spill_instead_of_hitting_an_index_limit() {
+        let limits = AnimLimits { resident_frames: 2, ..ANIM_LIMITS };
+        let mut frames = decode_animation(Cursor::new(tiled_gif(1, 7)), || false, limits, 2048).unwrap().unwrap();
+        assert_eq!((frames.memory.len(), frames.len()), (2, 7));
+        for i in [6, 2, 1, 5] {
+            assert_eq!(read_frame(&mut frames, i).delay_ms, [40, 90][i % 2]);
+        }
+        assert!(frames.get(7, &egui::Context::default()).is_err());
+    }
+
+    #[test]
+    fn latest_background_request_survives_rapid_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("final.gif");
+        std::fs::write(&path, bytes(GIF)).unwrap();
+        let loader = AnimLoader::new().unwrap();
+        let ctx = egui::Context::default();
+        for _ in 0..100 {
+            loader.request(dir.path().join("obsolete.gif"), 2048, &Arc::default(), &ctx).unwrap();
+        }
+        let dest = Arc::default();
+        loader.request(path, 2048, &dest, &ctx).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(result) = dest.lock().unwrap().take() {
+                assert_eq!(result.unwrap().unwrap().len(), 2);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "最新请求未唤醒解码线程");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn spooling_preserves_native_dimensions_within_gpu_limit() {
+        let mut gif = tiled_gif(1, 2);
+        gif[6..8].copy_from_slice(&3000u16.to_le_bytes());
+        let mut frames = decode_animation(Cursor::new(gif), || false, AnimLimits { memory: 0, ..ANIM_LIMITS }, 4096).unwrap().unwrap();
+        assert_eq!(read_frame(&mut frames, 1).image.size, [3000, 1]);
+    }
+
+    #[test]
+    fn disk_playback_wraps_pauses_and_supersedes_pending_steps() {
+        let limits = AnimLimits { memory: 4, ..ANIM_LIMITS };
+        let frames = decode_animation(Cursor::new(tiled_gif(1, 6)), || false, limits, 2048).unwrap();
+        let mut app = crate::DaDaViewApp::default();
+        *app.anim_pending.lock().unwrap() = Some(Ok(frames));
+        let ctx = egui::Context::default();
+        let tick = |app: &mut crate::DaDaViewApp, time| {
+            let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| app.update_animation(ctx));
+        };
+        let await_frame = |app: &mut crate::DaDaViewApp, time, wanted| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                tick(app, time);
+                if app.anim_current == wanted { break; }
+                assert!(std::time::Instant::now() < deadline, "播放调度未显示目标帧 {wanted}");
+                std::thread::yield_now();
+            }
+        };
+        tick(&mut app, 0.0);
+        app.anim_paused = true;
+        app.step_anim_frame(-1, &ctx); // 从首帧回绕到磁盘末帧
+        app.step_anim_frame(-1, &ctx); // 末帧请求尚未显示，目标应继续减一
+        await_frame(&mut app, 1.0, 4);
+        assert_eq!(app.current_pixels[0], Color32::RED);
+        tick(&mut app, 2.0);
+        assert_eq!(app.anim_current, 4);
+        app.anim_paused = false;
+        await_frame(&mut app, 3.0, 5);
+        assert_eq!(app.current_pixels[0], Color32::BLUE);
+        tick(&mut app, 3.05); // 蓝帧 90 ms，以实际显示时间起算
+        assert_eq!(app.anim_current, 5);
+        tick(&mut app, 3.10);
+        assert_eq!(app.anim_current, 0);
+        app.step_anim_frame(1, &ctx); // 切图时还有一次磁盘读取未被 UI 接收
+        app.reset_animation();
+        tick(&mut app, 4.0);
+        assert!(!app.is_animated);
+        assert_eq!(app.anim_frames.len(), 0);
     }
 
     #[test]
@@ -304,19 +589,44 @@ mod animation_tests {
             let mut file = Cursor::new(Vec::new());
             DynamicImage::new_rgba8(2, 2).write_to(&mut file, format).unwrap();
             file.set_position(0);
-            assert!(decode_animation(file, || false, 2, 16).unwrap().is_none());
+            assert!(decode_animation(file, || false, ANIM_LIMITS, 2048).unwrap().is_none());
         }
     }
 
     #[test]
     fn over_budget_or_damaged_tail_never_returns_partial_animation() {
-        for (count, size, reason) in [(1, 8, "帧数上限"), (2, 7, "帧缓存上限")] {
-            let err = decode_animation(Cursor::new(bytes(WEBP)), || false, count, size).err().unwrap();
-            assert!(err.to_string().contains(reason));
-        }
+        // 两个 1×1 记录恰好 16 字节，连时长字段也要计入磁盘预算。
+        let limits = AnimLimits { memory: 0, disk: 16, ..ANIM_LIMITS };
+        let mut exact = decode_animation(Cursor::new(bytes(WEBP)), || false, limits, 2048).unwrap().unwrap();
+        assert_eq!(read_frame(&mut exact, 1).delay_ms, 90);
+        let err = decode_animation(Cursor::new(bytes(WEBP)), || false, AnimLimits { disk: 15, ..limits }, 2048).err().unwrap();
+        assert!(err.to_string().contains("临时文件上限"));
         let mut damaged = bytes(APNG);
         damaged.truncate(damaged.len() - 24);
-        assert!(decode_animation(Cursor::new(damaged), || false, 2, 8).is_err());
+        assert!(decode_animation(Cursor::new(damaged), || false, AnimLimits { memory: 0, ..ANIM_LIMITS }, 2048).is_err());
+    }
+
+    #[test]
+    fn failed_disk_read_is_reported_and_worker_releases_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::tempfile_in(dir.path()).unwrap();
+        let mut disk = DiskFrames::start(file, [1, 1], 1).unwrap();
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match disk.get(0, &ctx) {
+                Err(e) => { assert!(e.to_string().contains("读取动画临时文件失败")); break; }
+                Ok(None) => std::thread::yield_now(),
+                Ok(Some(_)) => panic!("截断的文件不能产生完整帧"),
+            }
+            assert!(std::time::Instant::now() < deadline);
+        }
+        // 即使 UI 仍持有 DiskFrames，失败的读取线程也必须主动退出并释放文件。
+        while !matches!(disk.results.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+            || dir.path().read_dir().unwrap().next().is_some() {
+            assert!(std::time::Instant::now() < deadline, "临时文件未释放");
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -326,7 +636,7 @@ mod animation_tests {
             checks.set(checks.get() + 1);
             checks.get() > 2
         };
-        assert!(decode_animation(Cursor::new(bytes(WEBP)), cancelled, 2, 8).unwrap().is_none());
+        assert!(decode_animation(Cursor::new(bytes(WEBP)), cancelled, AnimLimits { memory: 0, ..ANIM_LIMITS }, 2048).unwrap().is_none());
     }
 }
 
@@ -362,7 +672,7 @@ pub(crate) fn preload_async(path: PathBuf, dest: Arc<Mutex<Option<PreloadedImage
     thread::spawn(move || {
         let _guard = PreloadGuard;
 
-        if let Ok(img) = open_image_robust(&path) {
+        if let Ok((img, animation_candidate)) = open_image_robust(&path) {
             let orig_w = img.width() as usize;
 
             let orig_h = img.height() as usize;
@@ -379,6 +689,7 @@ pub(crate) fn preload_async(path: PathBuf, dest: Arc<Mutex<Option<PreloadedImage
 
             *dest.lock().unwrap() = Some(PreloadedImage {
                 path: path.clone(),
+                animation_candidate,
                 tex_w: tw,
                 tex_h: th,
                 pixels,
