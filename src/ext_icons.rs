@@ -22,6 +22,8 @@ pub(crate) const DOC_ICON_EXTS: &[&str] = &[
     "vrm", "fbx", "pmx", "pmd", "usd", "usda", "usdc", "usdz",
     // 3D 打印（绿）
     "amf", "3mf", "gcode", "gco", "g",
+    // 新格式追加到末尾，保持已注册文件图标的资源序号。
+    "apng",
 ];
 
 /// 应用图标占用的资源 ID 与 Explorer 序号
@@ -47,7 +49,7 @@ pub(crate) fn doc_icon_shell_index(ext: &str) -> Option<u16> {
 /// 格式的类别名（用于注册表的 FriendlyTypeName）
 pub(crate) fn ext_category(ext: &str) -> &'static str {
     match ext {
-        "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tiff" | "tif" | "gif" | "ico" => "图像",
+        "apng" | "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tiff" | "tif" | "gif" | "ico" => "图像",
         "amf" | "3mf" | "gcode" | "gco" | "g" => "打印文件",
         _ => "模型",
     }

@@ -29,7 +29,7 @@ use file_assoc::register_file_association;
 use imaging::{
     ARROW_ZONE_H, ARROW_ZONE_W, AnimFrame, ModelRenderResult, PendingImage, PreloadedImage,
     adaptive_arrow_color, downsample_for_tint, image_dimensions_robust, in_arrow_zone,
-    load_gif_frames, load_image_async, preload_async,
+    load_anim_frames, load_image_async, preload_async,
 };
 use settings::{
     AppSettings, drag_binding_label, human_size, key_to_string, mini_size_pp, string_to_key,
@@ -162,10 +162,8 @@ struct DaDaViewApp {
 
     deferred_resize_time: Option<f64>, // 翻页后延迟 resize 的时间戳
 
-    // GIF 动画支持
+    // 多帧图片播放状态
     anim_frames: Vec<AnimFrame>, // 所有动画帧
-
-    anim_textures: Vec<Option<TextureHandle>>, // 每帧纹理缓存，避免来回重传
 
     anim_current: usize, // 当前帧索引
 
@@ -173,7 +171,7 @@ struct DaDaViewApp {
 
     is_animated: bool, // 当前图片是否是动画
 
-    anim_pending: Arc<Mutex<Option<Vec<AnimFrame>>>>, // 异步加载的 GIF 帧结果
+    anim_pending: Arc<Mutex<Option<imaging::AnimResult>>>, // 每次请求独占的结果槽
 
     anim_paused: bool, // 逐帧模式暂停
 
@@ -285,7 +283,6 @@ impl Default for DaDaViewApp {
             deferred_resize_time: None,
 
             anim_frames: Vec::new(),
-            anim_textures: Vec::new(),
 
             anim_current: 0,
 
@@ -334,7 +331,7 @@ impl DaDaViewApp {
                 .add_filter(
                     "图片",
                     &[
-                        "png", "jpg", "jpeg", "bmp", "webp", "tiff", "tif", "gif", "ico",
+                        "png", "apng", "jpg", "jpeg", "bmp", "webp", "tiff", "tif", "gif", "ico",
                     ],
                 )
                 .add_filter(
@@ -348,7 +345,7 @@ impl DaDaViewApp {
                 .add_filter(
                     "所有支持",
                     &[
-                        "png", "jpg", "jpeg", "bmp", "webp", "tiff", "tif", "gif", "ico", "obj",
+                        "png", "apng", "jpg", "jpeg", "bmp", "webp", "tiff", "tif", "gif", "ico", "obj",
                         "stl", "gltf", "glb", "ply", "off", "3ds", "dae", "vtk", "wrl", "vrml",
                         "amf", "3mf", "gcode", "gco", "g", "vrm", "fbx", "pmx", "pmd", "usd",
                         "usda", "usdc", "usdz",
@@ -441,19 +438,9 @@ impl DaDaViewApp {
 
         self.deferred_resize_time = None; // 首次打开不延迟
 
-        // 清除动画状态
-
-        self.anim_frames.clear();
-
-        self.anim_current = 0;
-
-        self.is_animated = false;
-
-        self.anim_paused = false;
-
-        self.anim_timeline = false;
-
-        *self.anim_pending.lock().unwrap() = None;
+        // 弃用上一次导航的所有图片结果（包括错误），避免旧线程覆盖新结果。
+        self.reset_image_requests();
+        self.reset_animation();
 
         // 3D 模型走独立加载路径
 
@@ -530,9 +517,7 @@ impl DaDaViewApp {
             }
         }
 
-        *self.pending.lock().unwrap() = None;
-
-        load_image_async(path, self.pending.clone(), self.pending_error.clone());
+        load_image_async(path, self.pending.clone(), self.pending_error.clone(), ctx.clone());
 
         self.load_comic_second(ctx);
 
@@ -624,19 +609,9 @@ impl DaDaViewApp {
         self.is_loading = true;
         self.refresh_info_cache();
 
-        // 清除动画状态
-
-        self.anim_frames.clear();
-
-        self.anim_current = 0;
-
-        self.is_animated = false;
-
-        self.anim_paused = false;
-
-        self.anim_timeline = false;
-
-        *self.anim_pending.lock().unwrap() = None;
+        // 弃用上一次导航的所有图片结果（包括错误），避免旧线程覆盖新结果。
+        self.reset_image_requests();
+        self.reset_animation();
 
         if let Ok((w, h)) = image_dimensions_robust(&path) {
             self.img_w = w as usize;
@@ -664,13 +639,21 @@ impl DaDaViewApp {
             self.deferred_resize_time = Some(now + 1.0);
         }
 
-        *self.pending.lock().unwrap() = None;
-
-        load_image_async(path, self.pending.clone(), self.pending_error.clone());
+        load_image_async(path, self.pending.clone(), self.pending_error.clone(), ctx.clone());
 
         self.load_comic_second(ctx);
 
         self.preload_neighbors();
+    }
+
+    /// 原像素直接交给纹理；箭头配色只保留 40×40 采样，不复制整张图。
+    fn display_pixels(&mut self, ctx: &egui::Context, pixels: Vec<Color32>, size: [usize; 2]) {
+        self.current_pixels = downsample_for_tint(&pixels, size[0], size[1], 40);
+        self.current_tex_size = [40, 40];
+        self.current_texture = Some(ctx.load_texture(
+            "image", egui::ColorImage { size, pixels }, egui::TextureOptions::default(),
+        ));
+        self.is_loading = false;
     }
 
     fn apply_pending(&mut self, ctx: &egui::Context) {
@@ -692,18 +675,7 @@ impl DaDaViewApp {
         };
 
         if let Some(pending) = pending {
-            let color_image = egui::ColorImage {
-                size: [pending.tex_w, pending.tex_h],
-                pixels: pending.pixels.clone(),
-            };
-
-            let texture = ctx.load_texture("image", color_image, egui::TextureOptions::default());
-
-            self.current_texture = Some(texture);
-
-            self.current_pixels = pending.pixels.clone();
-
-            self.current_tex_size = [pending.tex_w, pending.tex_h];
+            self.display_pixels(ctx, pending.pixels, [pending.tex_w, pending.tex_h]);
 
             self.img_w = pending.orig_w;
 
@@ -711,51 +683,7 @@ impl DaDaViewApp {
 
             self.is_loading = false;
 
-            // 检测是否是动画文件，如果是则异步加载所有帧
-
-            self.anim_frames.clear();
-
-            self.anim_current = 0;
-
-            self.is_animated = false;
-
-            if let Some(ref path) = self.current_path {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-
-                if ext == "gif" {
-                    self.is_animated = true;
-
-                    // 保存第一帧
-
-                    self.anim_frames.push(AnimFrame {
-                        pixels: pending.pixels,
-
-                        tex_w: pending.tex_w,
-
-                        tex_h: pending.tex_h,
-
-                        delay_ms: 100, // 默认
-                    });
-
-                    let now = ctx.input(|i| i.time);
-
-                    self.anim_next_time = now + 0.1;
-
-                    // 异步加载剩余帧
-
-                    let path_clone = path.clone();
-
-                    let anim_dest = self.anim_pending.clone();
-
-                    thread::spawn(move || {
-                        load_gif_frames(&path_clone, anim_dest);
-                    });
-                }
-            }
+            self.start_animation(ctx);
 
             self.preload_neighbors();
         }
@@ -1105,14 +1033,25 @@ impl DaDaViewApp {
         from
     }
 
-    fn load_comic_second(&mut self, _ctx: &egui::Context) {
+    fn reset_image_requests(&mut self) {
+        self.pending = Arc::default();
+        self.pending_error = Arc::default();
+        self.pending_second = Arc::default();
+    }
+
+    fn take_preloaded(&self, path: &std::path::Path) -> Option<PreloadedImage> {
+        [&self.loaded_next, &self.loaded_prev, &self.loaded_next2, &self.loaded_prev2]
+            .into_iter().find_map(|slot| Self::take_slot_if_match(slot, path, |p| &p.path))
+    }
+
+    fn load_comic_second(&mut self, ctx: &egui::Context) {
         self.comic_second_texture = None;
 
         self.comic_second_w = 0;
 
         self.comic_second_h = 0;
 
-        *self.pending_second.lock().unwrap() = None;
+        self.pending_second = Arc::default();
 
         if !self.comic_mode || self.image_files.len() < 2 {
             return;
@@ -1127,7 +1066,7 @@ impl DaDaViewApp {
         let next_path = self.image_files[next_idx].clone();
 
         // 先看预加载是否命中（路径必须匹配，否则弃用重读）
-        let maybe_pre = Self::take_slot_if_match(&self.loaded_next, &next_path, |p| &p.path);
+        let maybe_pre = self.take_preloaded(&next_path);
         if let Some(pre) = maybe_pre {
             *self.pending_second.lock().unwrap() = Some(PendingImage {
                 path: next_path,
@@ -1146,6 +1085,7 @@ impl DaDaViewApp {
                 next_path,
                 self.pending_second.clone(),
                 Arc::new(Mutex::new(None)),
+                ctx.clone(),
             );
         }
     }
@@ -1436,39 +1376,20 @@ impl DaDaViewApp {
 
         // 清除动画状态，否则动画循环会覆盖新图片纹理
 
-        self.anim_frames.clear();
+        self.reset_animation();
 
-        self.anim_current = 0;
-
-        self.is_animated = false;
-
-        self.anim_paused = false;
-
-        self.anim_timeline = false;
-
-        *self.anim_pending.lock().unwrap() = None;
-
-        let maybe_pre = Self::take_slot_if_match(&self.loaded_next, &path, |p| &p.path);
+        let maybe_pre = self.take_preloaded(&path);
 
         if let Some(pre) = maybe_pre {
+            self.reset_image_requests();
             self.current_index = next_idx;
 
             self.current_path = Some(path.clone());
 
             self.is_minimized = false;
 
-            let color_image = egui::ColorImage {
-                size: [pre.tex_w, pre.tex_h],
-                pixels: pre.pixels.clone(),
-            };
-
-            let texture = ctx.load_texture("image", color_image, egui::TextureOptions::default());
-
-            self.current_texture = Some(texture);
-
-            self.current_pixels = pre.pixels.clone();
-
-            self.current_tex_size = [pre.tex_w, pre.tex_h];
+            self.refresh_info_cache();
+            self.display_pixels(ctx, pre.pixels, [pre.tex_w, pre.tex_h]);
 
             self.img_w = pre.orig_w;
 
@@ -1493,44 +1414,7 @@ impl DaDaViewApp {
 
             self.deferred_resize_time = Some(now + 1.0);
 
-            // GIF 检测：预加载的数据没有 is_animated 信息，需要检查扩展名
-
-            let maybe_is_gif = self
-                .current_path
-                .as_ref()
-                .and_then(|p| p.extension())
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase()
-                == "gif";
-
-            if maybe_is_gif {
-                self.is_animated = true;
-
-                self.anim_frames.clear();
-
-                self.anim_current = 0;
-
-                self.anim_frames.push(AnimFrame {
-                    pixels: pre.pixels.clone(),
-
-                    tex_w: pre.tex_w,
-
-                    tex_h: pre.tex_h,
-
-                    delay_ms: 100,
-                });
-
-                self.anim_next_time = now + 0.1;
-
-                let _ = self.anim_pending.lock().unwrap().take();
-
-                let anim_dest = self.anim_pending.clone();
-
-                thread::spawn(move || {
-                    load_gif_frames(&path, anim_dest);
-                });
-            }
+            self.start_animation(ctx);
 
             self.preload_neighbors();
         } else {
@@ -1577,39 +1461,20 @@ impl DaDaViewApp {
 
         // 清除动画状态，否则动画循环会覆盖新图片纹理
 
-        self.anim_frames.clear();
+        self.reset_animation();
 
-        self.anim_current = 0;
-
-        self.is_animated = false;
-
-        self.anim_paused = false;
-
-        self.anim_timeline = false;
-
-        *self.anim_pending.lock().unwrap() = None;
-
-        let maybe_pre = Self::take_slot_if_match(&self.loaded_prev, &path, |p| &p.path);
+        let maybe_pre = self.take_preloaded(&path);
 
         if let Some(pre) = maybe_pre {
+            self.reset_image_requests();
             self.current_index = prev_idx;
 
             self.current_path = Some(path.clone());
 
             self.is_minimized = false;
 
-            let color_image = egui::ColorImage {
-                size: [pre.tex_w, pre.tex_h],
-                pixels: pre.pixels.clone(),
-            };
-
-            let texture = ctx.load_texture("image", color_image, egui::TextureOptions::default());
-
-            self.current_texture = Some(texture);
-
-            self.current_pixels = pre.pixels.clone();
-
-            self.current_tex_size = [pre.tex_w, pre.tex_h];
+            self.refresh_info_cache();
+            self.display_pixels(ctx, pre.pixels, [pre.tex_w, pre.tex_h]);
 
             self.img_w = pre.orig_w;
 
@@ -1634,44 +1499,7 @@ impl DaDaViewApp {
 
             self.deferred_resize_time = Some(now + 1.0);
 
-            // GIF 检测：预加载数据缺少帧信息，检查扩展名
-
-            let maybe_is_gif = self
-                .current_path
-                .as_ref()
-                .and_then(|p| p.extension())
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase()
-                == "gif";
-
-            if maybe_is_gif {
-                self.is_animated = true;
-
-                self.anim_frames.clear();
-
-                self.anim_current = 0;
-
-                self.anim_frames.push(AnimFrame {
-                    pixels: pre.pixels.clone(),
-
-                    tex_w: pre.tex_w,
-
-                    tex_h: pre.tex_h,
-
-                    delay_ms: 100,
-                });
-
-                self.anim_next_time = now + 0.1;
-
-                let _ = self.anim_pending.lock().unwrap().take();
-
-                let anim_dest = self.anim_pending.clone();
-
-                thread::spawn(move || {
-                    load_gif_frames(&path, anim_dest);
-                });
-            }
+            self.start_animation(ctx);
 
             self.preload_neighbors();
         } else {
@@ -1679,6 +1507,63 @@ impl DaDaViewApp {
 
             self.load_image_keep_size(path, ctx);
         }
+    }
+
+    fn update_animation(&mut self, ctx: &egui::Context) {
+        let ready = self.anim_pending.lock().unwrap().take();
+        match ready {
+            Some(Ok(Some(frames))) => {
+                self.anim_frames = frames;
+                self.is_animated = true;
+                self.anim_current = 0;
+                // APNG 的默认预览图不一定是动画第一帧。
+                self.apply_anim_frame(ctx);
+            }
+            Some(Err(err)) => {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_title("无法播放动画")
+                    .set_description(format!("{err}。已保留静态预览，不播放部分帧。"))
+                    .show();
+            }
+            _ => {}
+        }
+        if self.is_animated && !self.anim_paused {
+            let now = ctx.input(|i| i.time);
+            if now >= self.anim_next_time {
+                self.step_anim_frame(1, ctx);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.anim_next_time - now));
+        }
+    }
+
+    fn reset_animation(&mut self) {
+        self.anim_pending = Arc::default();
+        self.anim_frames.clear();
+        self.anim_current = 0;
+        self.is_animated = false;
+        self.anim_paused = false;
+        self.anim_timeline = false;
+    }
+
+    fn start_animation(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.current_path.as_ref() else { return };
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !["gif", "webp", "png", "apng"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+            return;
+        }
+        let path = path.clone();
+        // 即使重新打开同一路径，旧任务也不能向新槽发布结果。
+        self.anim_pending = Arc::default();
+        let dest = Arc::downgrade(&self.anim_pending);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = load_anim_frames(&path, || dest.strong_count() == 0);
+            if let Some(dest) = dest.upgrade() {
+                *dest.lock().unwrap() = Some(result);
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// 逐帧步进（dir: -1=上一帧, 1=下一帧）
@@ -1703,18 +1588,13 @@ impl DaDaViewApp {
     fn apply_anim_frame(&mut self, ctx: &egui::Context) {
         let frame = &self.anim_frames[self.anim_current];
 
-        let color_image = egui::ColorImage {
-            size: [frame.tex_w, frame.tex_h],
-            pixels: frame.pixels.clone(),
-        };
-
-        let texture = ctx.load_texture("image", color_image, egui::TextureOptions::default());
-
-        self.current_texture = Some(texture);
-
-        self.current_pixels = frame.pixels.clone();
-
-        self.current_tex_size = [frame.tex_w, frame.tex_h];
+        if let Some(texture) = self.current_texture.as_mut() {
+            texture.set(frame.image.clone(), egui::TextureOptions::default());
+        }
+        let [w, h] = frame.image.size;
+        self.current_pixels = downsample_for_tint(&frame.image.pixels, w, h, 40);
+        self.current_tex_size = [40, 40];
+        self.anim_next_time = ctx.input(|i| i.time) + f64::from(frame.delay_ms) / 1000.0;
     }
 
     fn resize_for_comic_mode(&self, ctx: &egui::Context) {
@@ -1895,7 +1775,7 @@ impl DaDaViewApp {
             "普通"
         };
 
-        let mut lines = vec![format!("文件名：{}", name), format!("格式：{}", ext)];
+        let mut lines = vec![format!("格式：{}", ext)];
 
         if self.viewing_3d {
             if let Some(model) = &self.model {
@@ -1949,39 +1829,53 @@ impl DaDaViewApp {
             lines.push(format!("模式：{}", mode_str));
         }
 
-        let lines = lines;
-
+        let bounds = rect.shrink(8.0);
         let pad = 10.0;
+        let width = bounds.width().min(336.0);
+        let inner = width - 2.0 * pad;
+        if inner < 1.0 || bounds.height() <= 2.0 * pad {
+            return;
+        }
 
-        let line_h = 20.0;
-
+        let painter = ui.painter_at(bounds);
+        let text = Color32::from_rgb(242, 246, 251);
+        let muted = Color32::from_rgb(176, 193, 211);
         let font = egui::FontId::proportional(13.0);
+        let title = painter.layout(name.to_owned(), egui::FontId::proportional(15.0), text, inner);
+        let label_w = 70.0_f32.min(inner * 0.42);
+        let mut height = pad * 2.0 + title.size().y + 12.0;
+        let mut rows = Vec::with_capacity(lines.len());
+        for line in &lines {
+            let (label, value) = line.split_once('：').unwrap_or(("", line));
+            let color = if label == "错误" { Color32::from_rgb(255, 176, 165) } else { text };
+            let label = painter.layout(label.to_owned(), font.clone(), muted, label_w);
+            let value = painter.layout(value.to_owned(), font.clone(), color, inner - label_w);
+            let row_h = label.size().y.max(value.size().y) + 3.0;
+            height += row_h;
+            rows.push((label, value, row_h));
+        }
 
-        let bg_w = 300.0;
-
-        let bg_h = lines.len() as f32 * line_h + pad * 2.0;
-
-        let bg_rect = egui::Rect::from_min_size(
-            rect.left_top() + egui::vec2(pad, pad),
-            egui::vec2(bg_w, bg_h),
+        let card = egui::Rect::from_min_size(
+            bounds.min, egui::vec2(width, height.min(bounds.height())),
         );
-
-        ui.painter_at(rect).rect_filled(
-            bg_rect,
-            6.0,
-            Color32::from_rgba_premultiplied(0, 0, 0, 180),
+        painter.rect(
+            card, 7.0, Color32::from_rgba_unmultiplied(21, 28, 38, 238),
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(82, 99, 118)),
         );
-
-        for (i, line) in lines.iter().enumerate() {
-            let pos = bg_rect.left_top() + egui::vec2(pad, pad + i as f32 * line_h);
-
-            ui.painter_at(rect).text(
-                pos,
-                egui::Align2::LEFT_TOP,
-                line,
-                font.clone(),
-                Color32::WHITE,
-            );
+        let painter = ui.painter_at(card.shrink(pad));
+        let mut pos = card.min + egui::vec2(pad, pad);
+        let title_h = title.size().y;
+        painter.galley(pos, title, text);
+        pos.y += title_h + 5.0;
+        painter.line_segment(
+            [pos, pos + egui::vec2(inner, 0.0)],
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 83, 100)),
+        );
+        pos.y += 7.0;
+        for (label, value, row_h) in rows {
+            painter.galley(pos, label, muted);
+            painter.galley(pos + egui::vec2(label_w, 0.0), value, text);
+            pos.y += row_h;
         }
     }
 
@@ -2008,31 +1902,23 @@ impl DaDaViewApp {
 
         let mut settings_visuals = egui::Visuals::dark();
 
-        settings_visuals.panel_fill = Color32::from_rgb(38, 38, 46);
+        settings_visuals.panel_fill = Color32::from_rgb(28, 35, 46);
+        settings_visuals.extreme_bg_color = Color32::from_rgb(19, 25, 34);
+        settings_visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(210, 220, 233);
 
-        settings_visuals.extreme_bg_color = Color32::from_rgb(28, 28, 34);
-
-        settings_visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(50, 50, 60);
-
-        settings_visuals.widgets.noninteractive.fg_stroke =
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(160, 160, 170));
-
-        settings_visuals.widgets.inactive.bg_fill = Color32::from_rgb(55, 55, 68);
-
-        settings_visuals.widgets.inactive.fg_stroke =
-            egui::Stroke::new(1.0_f32, Color32::from_rgb(200, 200, 210));
-
-        settings_visuals.widgets.hovered.bg_fill = Color32::from_rgb(70, 70, 90);
-
-        settings_visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-
-        settings_visuals.widgets.active.bg_fill = Color32::from_rgb(80, 80, 110);
-
-        settings_visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
-
-        settings_visuals.selection.bg_fill = Color32::from_rgb(90, 130, 220);
-
-        settings_visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
+        // 按钮使用 weak_bg_fill，勾选框等控件使用 bg_fill。
+        for (state, fill, edge) in [
+            (&mut settings_visuals.widgets.inactive, (46, 56, 71), (86, 102, 120)),
+            (&mut settings_visuals.widgets.hovered, (54, 74, 98), (146, 186, 234)),
+            (&mut settings_visuals.widgets.active, (44, 83, 128), (185, 215, 250)),
+        ] {
+            state.bg_fill = Color32::from_rgb(fill.0, fill.1, fill.2);
+            state.weak_bg_fill = state.bg_fill;
+            state.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(edge.0, edge.1, edge.2));
+            state.fg_stroke.color = Color32::from_rgb(239, 244, 251);
+        }
+        settings_visuals.selection.bg_fill = Color32::from_rgb(53, 92, 141);
+        settings_visuals.selection.stroke = egui::Stroke::new(1.5_f32, Color32::WHITE);
 
         let area = egui::Area::new(egui::Id::new("settings_panel"))
             .fixed_pos(panel_rect.left_top())
@@ -2046,18 +1932,18 @@ impl DaDaViewApp {
 
             // 圆角背景
 
-            ui.painter()
-                .rect_filled(panel_rect, 12.0, Color32::from_rgb(38, 38, 46));
-
-            ui.painter().rect_stroke(
+            ui.painter().rect(
                 panel_rect,
-                12.0,
-                egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 85)),
+                10.0,
+                settings_visuals.panel_fill,
+                egui::Stroke::new(1.0_f32, Color32::from_rgb(89, 105, 125)),
             );
 
             // 临时切换到设置面板视觉风格
 
             ui.visuals_mut().clone_from(&settings_visuals);
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.add_space(6.0);
 
             // 标题栏
 
@@ -2074,11 +1960,8 @@ impl DaDaViewApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(10.0);
 
-                    let close_resp = ui.button(
-                        RichText::new("✕")
-                            .size(16.0)
-                            .color(Color32::from_rgb(180, 180, 190)),
-                    );
+                    let close_resp = ui.button(RichText::new("✕").size(16.0))
+                        .on_hover_text("关闭设置");
 
                     if close_resp.clicked() {
                         self.show_settings = false;
@@ -2141,44 +2024,19 @@ impl DaDaViewApp {
                                 |ui| {
                                     let is_rebinding = self.rebinding.as_deref() == Some(label);
 
-                                    let btn_text = if is_rebinding {
-                                        "按下新按键...".to_string()
-                                    } else {
-                                        binding.clone()
-                                    };
-
                                     ui.add_space(10.0);
-
-                                    if is_rebinding {
-                                        let resp = ui.button(
-                                            RichText::new(btn_text)
-                                                .size(12.0)
-                                                .color(Color32::from_rgb(255, 220, 100))
-                                                .strong(),
-                                        );
-
-                                        let rect = resp.rect.expand(2.0);
-
-                                        ui.painter().rect_stroke(
-                                            rect,
-                                            4.0,
-                                            egui::Stroke::new(
-                                                2.0_f32,
-                                                Color32::from_rgb(255, 200, 80),
-                                            ),
-                                        );
-
-                                        if resp.clicked() { /* 已经在绑定中，忽略 */ }
+                                    let button = if is_rebinding {
+                                        egui::Button::new(RichText::new("按下新按键…").size(12.0).strong())
+                                            .fill(Color32::from_rgb(89, 66, 33))
+                                            .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(245, 198, 119)))
                                     } else {
-                                        let resp = ui.button(
-                                            RichText::new(btn_text)
-                                                .size(12.0)
-                                                .color(Color32::from_rgb(220, 220, 230)),
-                                        );
-
-                                        if resp.clicked() {
-                                            self.rebinding = Some(label.to_string());
-                                        }
+                                        egui::Button::new(RichText::new(binding.as_str()).size(12.0))
+                                    };
+                                    let width = ui.available_width().clamp(0.0, 96.0);
+                                    let resp = ui.add(button.min_size(egui::vec2(width, 24.0)))
+                                        .on_hover_text(if is_rebinding { "Esc 取消" } else { "点击更改快捷键" });
+                                    if !is_rebinding && resp.clicked() {
+                                        self.rebinding = Some(label.to_string());
                                     }
                                 },
                             );
@@ -2683,68 +2541,7 @@ impl eframe::App for DaDaViewApp {
             }
         }
 
-        // GIF 动画帧处理
-
-        // 检查异步加载的帧是否就绪
-
-        {
-            let maybe_frames = self.anim_pending.lock().unwrap().take();
-
-            if let Some(frames) = maybe_frames
-                && !frames.is_empty()
-            {
-                self.anim_frames = frames;
-                self.anim_textures.clear();
-                self.anim_current = 0;
-            }
-        }
-
-        // 帧切换（非暂停时自动播放）
-
-        if self.is_animated && self.anim_frames.len() > 1 && !self.anim_paused {
-            let now = ctx.input(|i| i.time);
-            let need_upload = self
-                .anim_textures
-                .get(self.anim_current)
-                .is_none_or(|t| t.is_none());
-            if now >= self.anim_next_time || need_upload {
-                if now >= self.anim_next_time {
-                    self.anim_current = (self.anim_current + 1) % self.anim_frames.len();
-                    let frame = &self.anim_frames[self.anim_current];
-                    self.anim_next_time = now + frame.delay_ms as f64 / 1000.0;
-                }
-                let fi = self.anim_current;
-                let stale = self
-                    .anim_textures
-                    .get(fi)
-                    .and_then(|o| o.as_ref())
-                    .is_none_or(|tex| {
-                        self.current_texture
-                            .as_ref()
-                            .is_none_or(|cur| cur.id() != tex.id())
-                    });
-                if stale {
-                    let frame = &self.anim_frames[fi];
-                    let tex = ctx.load_texture(
-                        "image",
-                        egui::ColorImage {
-                            size: [frame.tex_w, frame.tex_h],
-                            pixels: frame.pixels.clone(),
-                        },
-                        egui::TextureOptions::default(),
-                    );
-                    self.current_pixels = frame.pixels.clone();
-                    self.current_tex_size = [frame.tex_w, frame.tex_h];
-                    self.current_texture = Some(tex);
-                    if self.anim_textures.len() == self.anim_frames.len() {
-                        self.anim_textures[fi] = self.current_texture.clone();
-                    }
-                }
-            }
-            // 只在下一帧到期时唤醒，不再忙刷
-            let delay = ((self.anim_next_time - ctx.input(|i| i.time)) * 1000.0).max(16.0) as u64;
-            ctx.request_repaint_after(std::time::Duration::from_millis(delay));
-        }
+        self.update_animation(ctx);
 
         // 处理命令行传入的图片路径
 
@@ -3669,6 +3466,43 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_tests_upload_only_on_changes_and_ignore_old_result() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture("预览", egui::ColorImage::new([1, 1], Color32::BLACK), Default::default());
+        let id = texture.id();
+        let mut app = DaDaViewApp { current_texture: Some(texture), ..Default::default() };
+        let frames = || [Color32::RED, Color32::BLUE].map(|color| AnimFrame {
+            image: Arc::new(egui::ColorImage::new([1, 1], color)), delay_ms: 100,
+        }).into_iter().collect();
+        let tick = |app: &mut DaDaViewApp, time, step| {
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let output = ctx.run(input, |ctx| {
+                app.update_animation(ctx);
+                if step { app.step_anim_frame(-1, ctx); }
+            });
+            assert_eq!(app.current_texture.as_ref().unwrap().id(), id);
+            output.textures_delta.set.iter().filter(|(k, _)| *k == id).count()
+        };
+
+        tick(&mut app, 0.0, false); // 消耗静态预览首次上传
+        *app.anim_pending.lock().unwrap() = Some(Ok(Some(frames())));
+        assert_eq!(tick(&mut app, 1.0, false), 1);
+        assert_eq!(tick(&mut app, 1.05, false), 0);
+        assert_eq!(tick(&mut app, 1.11, false), 1);
+        assert_eq!(app.anim_current, 1);
+        app.anim_paused = true;
+        assert_eq!(tick(&mut app, 2.0, false), 0);
+        assert_eq!(tick(&mut app, 2.1, true), 1);
+        assert_eq!(app.anim_current, 0);
+
+        let old_slot = app.anim_pending.clone();
+        app.reset_animation();
+        *old_slot.lock().unwrap() = Some(Ok(Some(frames())));
+        assert_eq!(tick(&mut app, 3.0, false), 0);
+        assert!(!app.is_animated);
+    }
 
     fn pre(path: &str) -> PreloadedImage {
         PreloadedImage {

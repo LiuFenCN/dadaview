@@ -26,7 +26,7 @@ CATEGORY = {
 }
 
 EXT_CATEGORY = {
-    "png": "image", "jpg": "image", "jpeg": "image", "bmp": "image",
+    "apng": "image", "png": "image", "jpg": "image", "jpeg": "image", "bmp": "image",
     "webp": "image", "tiff": "image", "tif": "image", "gif": "image", "ico": "image",
     "obj": "model", "stl": "model", "gltf": "model", "glb": "model", "ply": "model",
     "off": "model", "3ds": "model", "dae": "model", "vtk": "model", "wrl": "model",
@@ -122,7 +122,11 @@ def pack_ico(images):
 
 
 def main():
-    exts = sorted(EXT_CATEGORY.keys())
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ext", choices=sorted(EXT_CATEGORY))
+    ext = parser.parse_args().ext
+    exts = [ext] if ext else sorted(EXT_CATEGORY)
     total = 0
     for ext in exts:
         frames = []

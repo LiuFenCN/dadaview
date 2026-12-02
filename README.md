@@ -11,12 +11,12 @@
 - 图片浏览：缩放、拖动、文件夹内前后翻页（默认按修改时间新→旧，与资源管理器一致）
 - 多窗口：每次打开都是独立窗口，互不影响；每个窗口可单独置顶
 - 漫画模式：双页并排，翻页自动跳过非图片文件
-- GIF 动图播放
+- GIF、动态 WebP、APNG（`.png` / `.apng`）播放：空格暂停或继续，暂停后用左右方向键逐帧查看。动画解码帧缓存上限为 128 MiB、最多 2048 帧；超过上限会提示并保留静态预览。
 - 3D 模型查看：拖动旋转、滚轮缩放；交互时软件光栅化快速预览，静止后 GPU 渲染高清帧
 - 3D 贴图：GLB/glTF 的 baseColorTexture 在两条渲染路径上都会显示；支持二进制 FBX（Blender / SDK 导出）
 - 资源管理器缩略图：模型文件在「大图标 / 中等图标」视图下显示真实预览（`dadaview_thumb.dll` 作为 `IThumbnailProvider` 在资源管理器进程内用同一套软件光栅化渲染），解析失败时自动回落到格式文档图标
 - Image browsing with zoom, pan and folder paging (newest-modified first, matching Explorer)
-- Independent windows, per-window always-on-top, comic two-page mode, animated GIF
+- Independent windows, per-window always-on-top, comic two-page mode, animated GIF/WebP/APNG playback
 - 3D preview with software rasterization while orbiting and GPU rendering when idle
 - glTF/GLB baseColor textures plus binary FBX support
 
@@ -37,7 +37,7 @@
 
 ## 支持格式 · Supported formats
 
-- 图片：PNG、JPEG、BMP、WebP、TIFF、GIF、ICO
+- 图片：PNG、APNG、JPEG、BMP、WebP、TIFF、GIF、ICO
 - 模型：OBJ、STL、GLB/GLTF/VRM、PLY、OFF、3DS、DAE、VTK、WRL、AMF、3MF、G-code、FBX、PMX/PMD、USD/USDZ
 - 工程格式（Blend、STEP/IGES、3DM、C4D、MAX、SKP 等）会明确提示不支持
 
