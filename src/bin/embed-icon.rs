@@ -45,7 +45,7 @@ const IMAGE_ICON_TYPE: GDI_IMAGE_TYPE = GDI_IMAGE_TYPE(1);
 const PRODUCT_NAME: &str = "DaDaView";
 const COMPANY_NAME: &str = "LiuFenCN";
 const FILE_DESCRIPTION: &str = "DaDaView 图片查看器 + 3D 模型预览";
-const COPYRIGHT: &str = "Copyright (C) 2026 LiuFenCN · AGPL-3.0";
+const COPYRIGHT: &str = "Copyright (C) 2026 LiuFenCN · LiuFenCN NonCommercial Attribution 1.0";
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()

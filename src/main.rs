@@ -2519,6 +2519,19 @@ impl DaDaViewApp {
                         });
                     }
 
+                    // 作者与许可信息
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "DaDaView · 作者 LiuFenCN（六六） · 仓库 github.com/LiuFenCN/dadaview · 联系 792818521@qq.com\n许可：LiuFenCN NonCommercial Attribution License 1.0（非商业免费；商业使用需取得书面授权）",
+                            )
+                            .size(11.0)
+                            .color(Color32::from_rgb(150, 160, 175)),
+                        );
+                    });
+
                     ui.add_space(10.0);
                 });
         });

@@ -4,7 +4,7 @@
 
 基于 Rust + egui，单文件可执行，启动快、占用小；既能日常看图，也能直接打开 OBJ / STL / GLB / FBX 等常见模型。
 
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+[![License: LiuFenCN NonCommercial 1.0](https://img.shields.io/badge/License-LiuFenCN%20NonCommercial%201.0-orange.svg)](LICENSE)
 
 ## 功能 · Features
 
@@ -33,7 +33,7 @@
 
 **版本号**：只维护根 `Cargo.toml` 的 `version` 一处。安装器的版本号、`exe` 属性页里的「文件版本 / 产品版本」、以及「应用和功能」里显示的版本都会自动跟随。
 
-**许可协议**：`LICENSE` 为 GNU AGPL v3 官方英文原文（具法律效力）；`LICENSE.zh-CN.md` 是中文要点导读，仅供参考。安装向导的许可页会先显示中文导读、再显示英文原文。
+**许可协议**：`LICENSE` 为 LiuFenCN NonCommercial Attribution License 1.0（基于 PolyForm Noncommercial 1.0.0 + 附加署名条款，英文原文，具法律效力）；`LICENSE.zh-CN.md` 是中文要点导读，仅供参考。安装向导的许可页会先显示中文导读、再显示英文原文。
 
 ## 支持格式 · Supported formats
 
@@ -130,6 +130,12 @@ DADAVIEW_GLB=模型.glb cargo test -- --ignored load_real_glb_sample
 
 ## 许可 · License
 
-GNU Affero General Public License v3.0，见 [LICENSE](LICENSE)。
+LiuFenCN NonCommercial Attribution License 1.0（基于 PolyForm Noncommercial 1.0.0 + Additional Attribution Terms）：非商业用途免费；分发副本及产品界面 / 关于页须展示仓库、作者与联系方式；商业用途需事先取得书面授权。见 [LICENSE](LICENSE)、[NOTICE](NOTICE)、[COMMERCIAL.md](COMMERCIAL.md)。
+
+- 仓库：<https://github.com/LiuFenCN/dadaview>
+- 作者：LiuFenCN（六六）
+- 联系：792818521@qq.com
 
 Copyright (c) 2026 LiuFenCN
+
+2026-12-30 之前已发布的版本仍按原 GNU AGPL-3.0 授权，详见 [LICENSE-CHANGE.md](LICENSE-CHANGE.md)。

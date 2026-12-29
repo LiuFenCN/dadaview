@@ -2,7 +2,7 @@
 name = "dadaview"
 version = "0.1.0"
 edition = "2024"
-license = "AGPL-3.0-only"
+license-file = "LICENSE"
 description = "DaDaView — Windows image viewer with 3D model preview"
 repository = "https://github.com/LiuFenCN/dadaview"
 readme = "README.md"
