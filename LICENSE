@@ -8,9 +8,10 @@ Required Notice: Copyright (c) 2026 LiuFenCN (六六). Repository: https://githu
 
 This repository is licensed under the PolyForm Noncommercial License 1.0.0
 (https://polyformproject.org/licenses/noncommercial/1.0.0), subject to the
-Additional Attribution Terms set out at the end of this file. If any Additional
-Attribution Term conflicts with the PolyForm Noncommercial License 1.0.0, the
-Additional Attribution Term controls to the extent of the conflict.
+Additional Attribution Terms and Use Restrictions set out at the end of this
+file. If any Additional Attribution Term conflicts with the PolyForm
+Noncommercial License 1.0.0, the Additional Attribution Term controls to the
+extent of the conflict.
 
 SPDX-License-Identifier: LicenseRef-LiuFenCN-NonCommercial-1.0
 
@@ -104,8 +105,12 @@ Use means anything you do with the software requiring one of your licenses.
 
 2. **No removal or alteration.** You must not remove, obscure, or alter the Required Notice or the attribution required by these Additional Attribution Terms. If you modify the Software, you must also clearly indicate that you modified it, without implying that the author endorses your changes or your product.
 
-3. **Commercial use requires a separate license.** Any commercial use requires a separate written commercial license from the licensor. For the purposes of these Additional Attribution Terms, commercial use includes, without limitation: use in or for a for-profit entity's business operations (including internal production or business use), use to provide a paid or revenue-generating product or service (including SaaS or hosted services), incorporation into client deliverables or paid consulting/outsourcing work, and any use primarily intended for commercial advantage or monetary compensation. Contact: 792818521@qq.com.
+3. **Commercial use requires a separate license.** Any commercial use requires a separate written commercial license from the licensor. For the purposes of these Additional Attribution Terms, commercial use includes, without limitation: use in or for a for-profit entity's business operations (including internal production or business use), use to provide a paid or revenue-generating product or service (including SaaS or hosted services), incorporation into client deliverables or paid consulting/outsourcing work, and any use primarily intended for commercial advantage or monetary compensation. Contact: 792818521@qq.com. The Licensor may decline to grant a commercial license to any party at its sole discretion, including any Excluded Party and any party intending a Prohibited Use.
 
 4. **Conditions.** These Additional Attribution Terms are conditions of the licenses granted under the PolyForm Noncommercial License 1.0.0. Failure to comply with them is a violation of the terms.
 
 5. **Third-party components.** Third-party components, dependencies, and assets included in or used with the Software remain under their own licenses; nothing in these Additional Attribution Terms restricts rights granted by those third-party licenses.
+
+6. **Excluded parties (no license to Anthropic).** No license or other right is granted under these terms to any Excluded Party. "Excluded Party" means: (a) Anthropic, PBC and its predecessors, successors, assigns, and any entity that controls, is controlled by, or is under common control with Anthropic, PBC (control means ownership of more than 50% of voting interests or the power to direct management or policies); (b) any officer, employee, contractor, agent, or representative acting for or on behalf of any entity described in (a); and (c) any crawler, scraper, training pipeline, evaluation harness, model, product, or automated system owned, operated, or controlled by any entity described in (a), to the extent operated for its benefit, including Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and any successor or internal research model. Any purported license, sublicense, assignment, or transfer to an Excluded Party is void. Excluded Parties must not access, copy, crawl, scrape, ingest, index, cache, train on, pretrain on, post-train on, fine-tune on, distill from, evaluate on, benchmark on, generate synthetic data from, or otherwise use the Software for any purpose, whether commercial or noncommercial. Any distribution, derivative work, or other permitted use must preserve Sections 6 and 7.
+
+7. **Prohibited uses.** No license is granted, and the Software must not be used, to promote, support, glorify, justify, or disseminate militarism, Japanese militarism, wars of aggression, war crimes, crimes against humanity, terrorism, or any ideology or activity that violates applicable laws or public order and good morals. The Licensor may refuse or terminate any license (including commercial licensing) for any party whose use falls within this Section 7.
